@@ -235,6 +235,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         b.step("xpu-router-oracle", "fn_router_dpas_1 standalone against a host reference").dependOn(&b.addInstallArtifact(router_oracle_exe, .{}).step);
         const head_oracle = b.createModule(.{ .root_source_file = b.path("zig/xpu_head_oracle.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "ze", .module = ze_mod }, .{ .name = "core", .module = runner_core }, .{ .name = "device_id", .module = device_id_mod }, .{ .name = "image", .module = embedded_fn } } });
         head_oracle.addAnonymousImport("exl3_qwen4_head_slice", .{ .root_source_file = b.path("zig/tests/fixtures/exl3_qwen4_head_slice.bin") });
+        head_oracle.addAnonymousImport("exl3_outproj_slice", .{ .root_source_file = b.path("zig/tests/fixtures/exl3_outproj_slice.bin") });
+        head_oracle.addImport("sys", runner_core);
         const head_oracle_exe = b.addExecutable(.{ .name = "tf-xpu-head-oracle", .root_module = head_oracle });
         b.step("xpu-head-oracle", "The lm_head trellis chain against the host dequantize reference").dependOn(&b.addInstallArtifact(head_oracle_exe, .{}).step);
     }

@@ -6,22 +6,32 @@ const std = @import("std");
 const ze = @import("ze");
 const core = @import("core");
 
-const fixture_bytes = @embedFile("exl3_qwen4_head_slice");
+const fixture_head = @embedFile("exl3_qwen4_head_slice");
+const fixture_outproj = @embedFile("exl3_outproj_slice");
+// argv[1] == "outproj" selects the out_proj slice config (k=2048, n=2048,
+// halves=10): the rank-0 slice view the TP=2 out slot runs.
+const fixture_bytes = if (@import("builtin").os.tag == .linux) blk: {
+    break :blk fixture_head; // replaced at runtime by argv selection below
+} else fixture_head;
+var fixture_selected: []const u8 = fixture_head;
 
-fn header() struct { halves: u16, k: usize, n: usize, tr_len: usize } {
-    const halves: u16 = @intCast(std.mem.readInt(u32, fixture_bytes[0..4], .little));
-    const k = std.mem.readInt(u32, fixture_bytes[4..8], .little);
-    const n = std.mem.readInt(u32, fixture_bytes[8..12], .little);
-    const tr_len = std.mem.readInt(u32, fixture_bytes[12..16], .little);
+fn header(fbytes: []const u8) struct { halves: u16, k: usize, n: usize, tr_len: usize } {
+    const halves: u16 = @intCast(std.mem.readInt(u32, fbytes[0..4], .little));
+    const k = std.mem.readInt(u32, fbytes[4..8], .little);
+    const n = std.mem.readInt(u32, fbytes[8..12], .little);
+    const tr_len = std.mem.readInt(u32, fbytes[12..16], .little);
     return .{ .halves = halves, .k = k, .n = n, .tr_len = tr_len };
 }
 
 pub fn main(init: std.process.Init) !void {
     _ = init;
-    const hdr = header();
-    const tr = fixture_bytes[16 .. 16 + hdr.tr_len];
-    const suh = fixture_bytes[16 + hdr.tr_len ..][0 .. hdr.k * 2];
-    const svh = fixture_bytes[16 + hdr.tr_len + hdr.k * 2 ..][0 .. hdr.n * 2];
+    const use_outproj = if (std.c.getenv("XPU_ORACLE_OUTPROJ")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (use_outproj) fixture_selected = fixture_outproj;
+    const fbytes = fixture_selected;
+    const hdr = header(fbytes);
+    const tr = fbytes[16 .. 16 + hdr.tr_len];
+    const suh = fbytes[16 + hdr.tr_len ..][0 .. hdr.k * 2];
+    const svh = fbytes[16 + hdr.tr_len + hdr.k * 2 ..][0 .. hdr.n * 2];
     std.debug.print("head slice: halves={d} K={d} N={d}\n", .{ hdr.halves, hdr.k, hdr.n });
 
     var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -39,7 +49,8 @@ pub fn main(init: std.process.Init) !void {
     const want = try a.alloc(f64, hdr.k * hdr.n);
     const scratch = try a.alloc(f64, 2 * hdr.k * hdr.n);
     const w: core.exl3_format.Width = .{ .halves = hdr.halves };
-    core.exl3_format.dequantize(w, .mul1, std.mem.bytesAsSlice(i16, tr_u16), hdr.k / 16, hdr.n / 16, suh_f16, svh_f16, want, scratch);
+    std.debug.print("deq: tr_u16.len={d} k/16={d} n/16={d} hdr.tr_len={d}\n", .{ tr_u16.len, hdr.k / 16, hdr.n / 16, hdr.tr_len });
+    core.exl3_format.dequantize(w, .mul1, std.mem.bytesAsSlice(i16, std.mem.sliceAsBytes(tr_u16)), hdr.k / 16, hdr.n / 16, suh_f16, svh_f16, want, scratch);
     const col_sums = try a.alloc(f64, hdr.n);
     for (0..hdr.n) |col| {
         var s: f64 = 0;
@@ -67,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     const svh_dev: *anyopaque = try gpu.deviceAlloc(svh.len);
     const yf_dev: *anyopaque = try gpu.deviceAlloc(yf_host.len);
     const y_dev: *anyopaque = try gpu.deviceAlloc(y_host.len);
-    const staging: [*]u8 = @ptrCast(try gpu.hostAlloc(y_host.len));
+    const staging: [*]u8 = @ptrCast(try gpu.hostAlloc(@max(y_host.len, hdr.n * 4)));
     const list = try gpu.immediate(0, 0);
     const api = gpu.api;
 
@@ -120,5 +131,35 @@ pub fn main(init: std.process.Init) !void {
     }
     std.debug.print("head A/B: {d} columns, {d} off, worst rel {d:.6}, mean got/ref {d:.6}\n", .{ hdr.n, off, worst, ratio_sum / @as(f64, @floatFromInt(hdr.n)) });
     if (off > 0) return error.HeadOracleMismatch;
+    // The engine's out slot uses the f32 yscale variant: run it on the SAME yf
+    // and compare against the same column sums (the f32 output has no bf16
+    // rounding, so the tolerance is tighter).
+    const yscale_f32 = try gpu.kernel(module, "exl3_yscale_f32");
+    try ze.check(gpu.api.zeKernelSetGroupSize(yscale_f32, 16, 1, 1));
+    const yf32_host = try a.alloc(u8, hdr.n * 4);
+    const yf32_dev: *anyopaque = try gpu.deviceAlloc(yf32_host.len);
+    try gpu.arg(yscale_f32, 0, yf_dev);
+    try gpu.arg(yscale_f32, 1, yf32_dev);
+    try gpu.arg(yscale_f32, 2, svh_dev);
+    try gpu.arg(yscale_f32, 3, @as(i32, @intCast(hdr.n)));
+    try gpu.arg(yscale_f32, 4, @as(i32, @intCast(hdr.n))); // NT
+    try gpu.arg(yscale_f32, 5, @as(i32, 1)); // M
+    try ze.check(api.zeCommandListAppendLaunchKernel(list, yscale_f32, &.{ .x = @intCast(hdr.n / 128), .y = 1 }, null, 0, null));
+    try ze.check(api.zeCommandListAppendMemoryCopy(list, staging, yf32_dev, yf32_host.len, null, 0, null));
+    try ze.check(api.zeCommandListHostSynchronize(list, std.math.maxInt(u64)));
+    @memcpy(yf32_host, staging[0..yf32_host.len]);
+    var f32_off: usize = 0;
+    var f32_worst: f64 = 0;
+    for (0..hdr.n) |i| {
+        const got: f64 = @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, yf32_host[i * 4 ..][0..4], .little))));
+        const ref = col_sums[i];
+        const rel = @abs(got - ref) / @max(1.0, @abs(ref));
+        if (ref != 0) {
+            if (rel > 0.001) f32_off += 1;
+            f32_worst = @max(f32_worst, rel);
+        }
+    }
+    std.debug.print("f32 yscale A/B: {d} off, worst rel {d:.6}\n", .{ f32_off, f32_worst });
+    if (f32_off > 0) return error.HeadOracleF32Mismatch;
     std.debug.print("PASS: the head chain matches the host dequantize reference\n", .{});
 }

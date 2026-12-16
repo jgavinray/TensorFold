@@ -148,6 +148,7 @@ pub fn unpack(w: Width, codebook: Codebook, trellis: []const i16, tiles_k: usize
     const n = tiles_n * 16;
     const words = w.tileWords();
     var tk: usize = 0;
+    std.debug.print("unpack: tiles_k={d} tiles_n={d} words={d} trellis.len={d}\n", .{ tiles_k, tiles_n, words, trellis.len });
     while (tk < tiles_k) : (tk += 1) {
         var tn: usize = 0;
         while (tn < tiles_n) : (tn += 1) {
