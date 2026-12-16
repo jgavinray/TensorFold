@@ -200,6 +200,7 @@ pub const Dev = struct {
     kf_q4: ?q4fast.Q4FastKernels = null,
     exl3: ?@import("xpu_weights.zig").Exl3Slots = null,
     exl3_kernels: ?@import("xpu_weights.zig").Exl3Kernels = null,
+    exl3_routed: ?@import("xpu_weights.zig").Exl3Routed = null,
     kf_fuse: ?q4fast.FuseKernels = null,
     kf_prefill: ?prefill.Kernels = null,
     base_mod: ze.H = null,

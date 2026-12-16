@@ -456,14 +456,28 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         const eroot = try exl3Root(&ebuf, root);
         // fused attention input (qkv + z) as one slot; out projection; HC down/upmix;
         // shared expert gate/up; routed down. Part n/k from the shape, same as fp8's.
-        // The pack fuses q and k with v in in_proj_qkv (2*qk + v rows) and keeps z separate.
-        lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, &.{
-            .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp) + full_v_attn(shp), .k = d.model.hidden },
-            .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden },
-        });
-        lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, &.{
-            .{ .name = "linear_attn.out_proj", .n = d.model.hidden, .k = full_v_attn(shp) },
-        });
+        if (linear) {
+            // The pack fuses q and k with v in in_proj_qkv (2*qk + v rows) and keeps z separate.
+            lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, &.{
+                .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp) + full_v_attn(shp), .k = d.model.hidden },
+                .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden },
+            });
+            lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, &.{
+                .{ .name = "linear_attn.out_proj", .n = d.model.hidden, .k = full_v_attn(shp) },
+            });
+        } else {
+            // Full-attention layers: q/k/v + the indexer's qk projection fused as the
+            // input slot; o_proj as the output slot. Widths are the pack's own svh.
+            lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, &.{
+                .{ .name = "self_attn.q_proj", .n = d.model.q_heads * 512, .k = d.model.hidden },
+                .{ .name = "self_attn.k_proj", .n = 512, .k = d.model.hidden },
+                .{ .name = "self_attn.v_proj", .n = 512, .k = d.model.hidden },
+                .{ .name = "self_attn.indexer.index_qk_proj", .n = 640, .k = d.model.hidden },
+            });
+            lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, &.{
+                .{ .name = "self_attn.o_proj", .n = d.model.hidden, .k = d.model.q_heads * 256 },
+            });
+        }
         lw.exl3_shared = try uploadExl3Slot(gpa, d, store, eroot, &.{
             .{ .name = "mlp.shared_expert.gate_proj", .n = d.model.expert_width, .k = d.model.hidden },
             .{ .name = "mlp.shared_expert.up_proj", .n = d.model.expert_width, .k = d.model.hidden },
@@ -532,14 +546,16 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         const q_spans = [_]Span{.{ .from = attention_rank * q_rows, .len = q_rows }};
         const kv_spans = [_]Span{.{ .from = kv_idx * 256, .len = kv_rows }};
         const idx_spans = [_]Span{.{ .from = 0, .len = 640 }};
-        lw.proj = try uploadStitched(gpa, pool, d, store, ap, d.model.hidden, &.{
-            .{ .suffix = ".q_proj", .full_n = d.model.q_heads * 512, .spans = &q_spans },
-            .{ .suffix = ".k_proj", .full_n = 512, .spans = &kv_spans },
-            .{ .suffix = ".v_proj", .full_n = 512, .spans = &kv_spans },
-            .{ .suffix = ".indexer.index_qk_proj", .full_n = 640, .spans = &idx_spans },
-        });
-        const out_key = try std.fmt.bufPrint(&pbuf, "{s}.o_proj", .{ap});
-        lw.out = try uploadPartitions(gpa, pool, d, store, out_key, d.model.q_heads * 256, attention_rank, shp.attn_odim, shp.pairedPartials());
+        if (d.model.format != .exl3) {
+            lw.proj = try uploadStitched(gpa, pool, d, store, ap, d.model.hidden, &.{
+                .{ .suffix = ".q_proj", .full_n = d.model.q_heads * 512, .spans = &q_spans },
+                .{ .suffix = ".k_proj", .full_n = 512, .spans = &kv_spans },
+                .{ .suffix = ".v_proj", .full_n = 512, .spans = &kv_spans },
+                .{ .suffix = ".indexer.index_qk_proj", .full_n = 640, .spans = &idx_spans },
+            });
+            const out_key = try std.fmt.bufPrint(&pbuf, "{s}.o_proj", .{ap});
+            lw.out = try uploadPartitions(gpa, pool, d, store, out_key, d.model.q_heads * 256, attention_rank, shp.attn_odim, shp.pairedPartials());
+        }
 
         const qn = try store.normScale(gpa, try store.hold(try std.fmt.bufPrint(&buf, "{s}.q_norm.weight", .{ap})));
         defer gpa.free(qn);
@@ -572,27 +588,62 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         lw.ple_nq = try d.upload(std.mem.sliceAsBytes(nq));
         lw.ple_nc = try d.upload(std.mem.sliceAsBytes(nc));
         const pconv = try store.hold(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{pp}));
-        if (pconv.dtype != .bf16 or pconv.dim(0) != d.model.wide() or pconv.bytes.len != d.model.wide() * 4 * 2) return error.UnexpectedTensor;
-        lw.ple_cw = try d.upload(pconv.bytes);
+        if (pconv.dtype == .f16 and pconv.dim(0) == d.model.wide() and pconv.bytes.len == d.model.wide() * 4 * 2) {
+            // EXL3 packs keep this glue at fp16; convert to bf16 bits for the kernel.
+            const out = try gpa.alloc(u8, pconv.bytes.len);
+            defer gpa.free(out);
+            for (0..pconv.bytes.len / 2) |i| {
+                const h: u16 = std.mem.readInt(u16, pconv.bytes[2 * i ..][0..2], .little);
+                const bits: u32 = @bitCast(@as(f32, @floatCast(@as(f16, @bitCast(h)))));
+                std.mem.writeInt(u16, out[2 * i ..][0..2], @intCast((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16), .little);
+            }
+            lw.ple_cw = try d.upload(out);
+        } else {
+            if (pconv.dtype != .bf16 or pconv.dim(0) != d.model.wide() or pconv.bytes.len != d.model.wide() * 4 * 2) return error.UnexpectedTensor;
+            lw.ple_cw = try d.upload(pconv.bytes);
+        }
     }
 
     if (d.model.format == .tfq) return lw;
     const first_e = rk * shp.local_e;
     if (d.model.qwen4()) {
-        if (d.model.format == .exl3) return error.Exl3RoutedExpertsPending; // P3: the grouped trellis expert kernel
-        lw.routed_gate = try weights.experts(gpa, d, store, mlp_root, "gate_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
-        lw.routed_up = try weights.experts(gpa, d, store, mlp_root, "up_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
-        lw.routed_down = try weights.experts(gpa, d, store, mlp_root, "down_proj", d.model.hidden, d.model.expert_width, first_e, shp.local_e);
+        if (d.model.format == .exl3) {
+            // P3: per-expert trellis groups upload now; the grouped kernel that
+            // consumes them is the next deliverable.
+            const experts_list = try gpa.alloc(weights.Exl3RoutedExpert, shp.local_e);
+            var rbuf: [288]u8 = undefined;
+            var pbuf2: [288]u8 = undefined;
+            for (0..shp.local_e) |ei| {
+                const e = first_e + ei;
+                const ep = try std.fmt.bufPrint(&rbuf, "{s}.experts.{d}", .{ mlp_root, e });
+                // separate buffer: exl3Root writes while ep (rbuf) is still its source
+                const eex = try exl3Root(&pbuf2, ep);
+                experts_list[ei] = .{
+                    .gate = try uploadExl3Part(gpa, d, store, try std.fmt.bufPrint(&rbuf, "{s}.gate_proj", .{eex}), d.model.expert_width, d.model.hidden, 0),
+                    .up = try uploadExl3Part(gpa, d, store, try std.fmt.bufPrint(&rbuf, "{s}.up_proj", .{eex}), d.model.expert_width, d.model.hidden, 0),
+                    .down = try uploadExl3Part(gpa, d, store, try std.fmt.bufPrint(&rbuf, "{s}.down_proj", .{eex}), d.model.hidden, d.model.expert_width, 0),
+                };
+            }
+            d.exl3_routed = .{ .experts = experts_list, .first = first_e, .count = shp.local_e };
+        } else {
+            lw.routed_gate = try weights.experts(gpa, d, store, mlp_root, "gate_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
+            lw.routed_up = try weights.experts(gpa, d, store, mlp_root, "up_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
+            lw.routed_down = try weights.experts(gpa, d, store, mlp_root, "down_proj", d.model.hidden, d.model.expert_width, first_e, shp.local_e);
+        }
     } else {
         lw.routed_gate = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.gate_proj", .{mlp_root}), d.model.expert_width, d.model.hidden, first_e, shp.local_e);
         lw.routed_up = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.up_proj", .{mlp_root}), d.model.expert_width, d.model.hidden, first_e, shp.local_e);
         lw.routed_down = try uploadRoutedSliceQ4(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.switch_mlp.down_proj", .{mlp_root}), d.model.hidden, d.model.expert_width, first_e, shp.local_e);
     }
 
-    lw.shared_gate = try uploadRowSlice(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.gate_proj", .{mlp_root}), d.model.expert_width, d.model.hidden, rk * shp.sh_w, shp.sh_w);
-    lw.shared_up = try uploadRowSlice(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.up_proj", .{mlp_root}), d.model.expert_width, d.model.hidden, rk * shp.sh_w, shp.sh_w);
-    const shared_key = try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.down_proj", .{mlp_root});
-    lw.shared_down = try uploadPartitions(gpa, pool, d, store, shared_key, d.model.expert_width, rk, shp.sh_w, shp.pairedPartials());
+    if (d.model.format != .exl3) {
+        // The exl3 shared expert lives in the trellis slot; the dense rows load
+        // reads MLX .weight tensors that don't exist there.
+        lw.shared_gate = try uploadRowSlice(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.gate_proj", .{mlp_root}), d.model.expert_width, d.model.hidden, rk * shp.sh_w, shp.sh_w);
+        lw.shared_up = try uploadRowSlice(gpa, pool, d, store, try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.up_proj", .{mlp_root}), d.model.expert_width, d.model.hidden, rk * shp.sh_w, shp.sh_w);
+        const shared_key = try std.fmt.bufPrint(&pbuf, "{s}.shared_expert.down_proj", .{mlp_root});
+        lw.shared_down = try uploadPartitions(gpa, pool, d, store, shared_key, d.model.expert_width, rk, shp.sh_w, shp.pairedPartials());
+    }
     return lw;
 }
 
@@ -682,7 +733,9 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
 
     for (devs, 0..) |*d, rk| {
         out[rk].mixer = try loadHcW(gpa, pool, d, &store, "language_model.model.hyper_connection_mixer", false);
-        out[rk].head = try uploadRowSlice(gpa, pool, d, &store, "language_model.lm_head", vocab, model.hidden, rk * shp.vocab_per, shp.vocab_per);
+        // The exl3 pack's lm_head is a trellis group; the dense rows load reads a
+        // .weight tensor that doesn't exist. The head slot below replaces it.
+        if (model.format != .exl3) out[rk].head = try uploadRowSlice(gpa, pool, d, &store, "language_model.lm_head", vocab, model.hidden, rk * shp.vocab_per, shp.vocab_per);
         out[rk].mtp = null;
         if (model.format == .exl3 and rk == 0) {
             var ebuf: [320]u8 = undefined;

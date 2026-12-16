@@ -226,3 +226,18 @@ pub const Exl3Kernels = struct {
     dequant: ze.H,
 };
 const ze = @import("ze");
+
+/// One routed expert's trellis groups, resident per rank: gate/up (k=hidden,
+/// n=expert_width) share a suh; down (k=expert_width, n=hidden) has its own.
+/// The grouped kernel launches per active expert over these device pointers.
+pub const Exl3RoutedExpert = struct {
+    gate: Exl3Part,
+    up: Exl3Part,
+    down: Exl3Part,
+};
+
+pub const Exl3Routed = struct {
+    experts: []Exl3RoutedExpert,
+    first: usize, // the rank's first global expert id
+    count: usize,
+};
