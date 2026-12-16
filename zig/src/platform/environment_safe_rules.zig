@@ -66,6 +66,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_SWEEP_FIRST", .scope = .xpu, .kind = .positive, .min = 256, .max = 2048, .forms = "256 to 2048 (the chunk the context sweep trials start from; default 2048)" },
     .{ .name = "XPU_SWEEP_NORESET", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 skips the sequence reset between sweep trials; default 0)" },
     .{ .name = "XPU_SWEEP_ID_MOD", .scope = .xpu, .kind = .positive, .min = 16, .max = 200000, .forms = "16 to 200000 (the sweep prompt ids wrap modulo this; default 200000)" },
+    .{ .name = "XPU_TEACHER_TWICE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the teacher-forced receipt a second time in-process; default 0)" },
     .{ .name = "XPU_MTP_DEPTH", .scope = .xpu, .kind = .u32, .min = 1, .max = 15, .forms = "a whole draft depth from 1 to 15 (default 6)" },
     .{ .name = "XPU_MTP_CONF", .scope = .xpu, .kind = .signed_real, .forms = "a finite cumulative log-probability cut (default -0.4)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },

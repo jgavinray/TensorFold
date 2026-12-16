@@ -94,7 +94,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (teacher) {
         if (steps == 0 or steps >= file_ids.items.len or file_ids.items.len > ctx) return error.InvalidTeacherForcedFixture;
-        return teacherForced(e, file_ids.items[0..steps], file_ids.items[steps..]);
+        const twice = @import("sys").environment.read(bool, "XPU_TEACHER_TWICE", false) catch false;
+        try teacherForced(e, file_ids.items[0..steps], file_ids.items[steps..]);
+        if (twice) {
+            std.debug.print("=== second cycle ===\n", .{});
+            try teacherForced(e, file_ids.items[0..steps], file_ids.items[steps..]);
+        }
+        return;
     }
     if (sweep) |len| return sweepChunks(e, len, steps);
     if (bench_lens.items.len > 0) {
