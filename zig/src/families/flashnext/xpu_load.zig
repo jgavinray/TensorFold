@@ -371,6 +371,28 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         const tw = tr.shape[tr.rank - 1];
         const row_bytes = tw * 2;
         if (tr.shape[0] == full_n) {
+            // trellis is [k/16][n/16][words]: slice the N-TILE axis (shape[1])
+            const k_tiles = tr.shape[0] / 16;
+            _ = k_tiles;
+        }
+        var tr_local = tr;
+        if (tr.rank >= 3 and tr.shape[1] == full_n / 16) {
+            // [k/16][n/16][words]: compact this rank's n-tile range (local copy -
+            // the store's cached record must stay pristine for the next layer)
+            const k_tiles = tr.shape[0];
+            const tiles = n / 16;
+            const tile_lo = rk * tiles;
+            const tr_rows = try gpa.alloc(u8, k_tiles * tiles * row_bytes);
+            defer gpa.free(tr_rows);
+            const src_stride = tr.shape[1] * row_bytes;
+            for (0..k_tiles) |kt| {
+                const src = tr.bytes[kt * src_stride + tile_lo * row_bytes ..][0 .. tiles * row_bytes];
+                @memcpy(tr_rows[kt * tiles * row_bytes ..][0 .. tiles * row_bytes], src);
+            }
+            tr_local.bytes = tr_rows;
+            tr_local.shape[1] = tiles;
+            tr = tr_local;
+        } else if (tr.shape[0] == full_n) {
             const tr_owned = try gpa.dupe(u8, tr.bytes[rk * n * row_bytes ..][0 .. n * row_bytes]);
             defer gpa.free(tr_owned);
             tr.bytes = tr_owned;
@@ -391,6 +413,9 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
     const zeros_n = try gpa.alloc(u8, 16 * n * 4);
     defer gpa.free(zeros_n);
     @memset(zeros_n, 0);
+    if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+        std.debug.print("EXL3 up {s}: tr={d} suh={d} svh={d} trptr={*}\n", .{ prefix, tr.bytes.len, suh.bytes.len, svh.bytes.len, tr.bytes.ptr });
+    }
     return .{
         .tr = try d.upload(tr.bytes),
         .suh = try d.upload(suh.bytes),

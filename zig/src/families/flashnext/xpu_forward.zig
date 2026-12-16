@@ -361,7 +361,8 @@ pub const Runner = struct {
                     try d.copy(d.staging.ptr, a.h, 64);
                     try d.copy(d.staging.ptr + 64, a.branch, 64);
                     try d.sync();
-                    std.debug.print("TP2 l={d} rk={d} h0={x:0>16} br0={x:0>16}\n", .{ l, rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]) });
+                    const f0: f32 = @bitCast(std.mem.readInt(u32, d.staging[64..68], .little));
+                    std.debug.print("TP2 l={d} rk={d} h0={x:0>16} br0={x:0>16} f0={d:.4}\n", .{ l, rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]), f0 });
                 };
             }
             for (0..r.tp) |rk| {

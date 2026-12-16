@@ -216,6 +216,7 @@ pub const Dev = struct {
     staging: []u8 = &.{},
     staging_used: usize = 0,
     snap_staging: []u8 = &.{},
+    big_staging: []u8 = &.{},
     snap_staging_used: usize = 0,
     allocated: usize = 0,
 
@@ -386,6 +387,24 @@ pub const Dev = struct {
 
     pub fn copyIn(d: *Dev, dst: *anyopaque, bytes: []const u8) !void {
         if (bytes.len == 0) return;
+        if (bytes.len > (8 << 20)) {
+            // Large uploads: dedicated staging + explicit syncs (a big in-flight
+            // burst through the shared staging pool corrupted a rank-1 head copy).
+            if (d.big_staging.len == 0) {
+                const cap: usize = 256 << 20;
+                d.big_staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+            }
+            var done2: usize = 0;
+            while (done2 < bytes.len) {
+                const n2 = @min(d.big_staging.len, bytes.len - done2);
+                @memcpy(d.big_staging[0..n2], bytes[done2..][0..n2]);
+                const p2: *anyopaque = @ptrFromInt(@intFromPtr(dst) + done2);
+                try ze.check(d.g.api.zeCommandListAppendMemoryCopy(d.list, p2, d.big_staging.ptr, n2, null, 0, null));
+                try d.sync();
+                done2 += n2;
+            }
+            return;
+        }
         if (d.staging.len == 0) {
             const cap: usize = 256 << 20;
             d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];

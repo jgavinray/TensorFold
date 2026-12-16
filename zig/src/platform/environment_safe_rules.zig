@@ -84,6 +84,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_ZERO_QSAP", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 zeroes the sparse-attention partials pm/pl/po on every sequence reset; default 1)" },
     .{ .name = "XPU_TP2_PROBE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints per-rank head shard digests at the logits gather; default 0)" },
     .{ .name = "XPU_TP2_TRACE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints per-rank hidden digests after the first three attention finishes; default 0)" },
+    .{ .name = "XPU_LOAD_TRACE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints every EXL3 part upload with byte sizes; default 0)" },
     .{ .name = "XPU_ZERO_NKR", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 zeroes qsa_nkr/qsa_spr on every sequence reset; default 0)" },
     .{ .name = "XPU_TRACE_GDN", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints one line per GDN slot dispatch; default 0)" },
     .{ .name = "XPU_PREFILL_SLICE", .scope = .xpu, .kind = .positive, .min = 1, .max = 2048, .forms = "1 to 2048 (caps the prefill pass width in rows; 0 uses the full chunk; default 0)" },
