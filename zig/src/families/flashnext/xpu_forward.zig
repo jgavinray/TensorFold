@@ -304,6 +304,20 @@ pub const Runner = struct {
                 try ops.hcReadout(d, a, lw.attn_hc, a.h, a.dummy, a.dummy, 0, rows);
                 const out_dst = if (r.shp.reducesAttention()) r.comm.currentSendBuf(rk) else a.branch;
                 try r.gdnRank(rk, lw, 0, &s.ranks[rk], rows, inplace, out_dst);
+                if (@import("sys").environment.read(bool, "XPU_TP2_TRACE", false) catch false) {
+                    if (d.staging.len == 0) {
+                        const cap: usize = 8 << 20;
+                        d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                    }
+                    try d.sync();
+                    try d.copy(d.staging.ptr, a.gout, 64);
+                    try d.copy(d.staging.ptr + 64, out_dst, 64);
+                    try d.copy(d.staging.ptr + 128, a.mixed, 64);
+                    try d.copy(d.staging.ptr + 192, a.proj, 64);
+                    try d.sync();
+                    const sf: f32 = @bitCast(std.mem.readInt(u32, d.staging[64..68], .little));
+                    std.debug.print("TP2 l0 rk={d} gout0={x:0>16} send0={x:0>16} sf={d:.4} mixed0={x:0>16} proj0={x:0>16}\n", .{ rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]), sf, std.hash.XxHash64.hash(0, d.staging[128..192]), std.hash.XxHash64.hash(0, d.staging[192..256]) });
+                }
             }
             try tp_hc.finishLayerAttn(r, 0, rows, br_dst[0..r.tp], fuse_hc);
             for (0..r.tp) |rk| {
@@ -346,6 +360,24 @@ pub const Runner = struct {
                     const ai = ld.attnIndex(l);
                     const rs = &s.ranks[rk];
                     try r.attnRank(rk, lw, rs.kc[ai], rs.vc[ai], rs.ikc[ai], rs.pooled[ai], pos0, rows, out_dst);
+                }
+                if (@import("sys").environment.read(bool, "XPU_TP2_TRACE", false) catch false) {
+                    if (l == 0) {
+                        const d = &r.devs[rk];
+                        const a0p = &r.acts[rk];
+                        if (d.staging.len == 0) {
+                            const cap: usize = 8 << 20;
+                            d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                        }
+                        try d.sync();
+                        // gout head (bf16), the send buf's first f32, and gout NaN scan
+                        try d.copy(d.staging.ptr, a0p.gout, 64);
+                        try d.copy(d.staging.ptr + 64, a0p.proj, 64);
+                        try d.sync();
+                        const gf: f32 = @bitCast(std.mem.readInt(u32, d.staging[64..68], .little));
+                        std.debug.print("TP2 l0 rk={d} gout0={x:0>16} proj0={x:0>16}\n", .{ rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]) });
+                        _ = gf;
+                    }
                 }
             }
             if (sp_hc) try sp_hc_mod.layerAttnFinish(r, rows, l) else try tp_hc.finishLayerAttn(r, l, rows, br_dst[0..r.tp], fuse_hc);

@@ -420,6 +420,9 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
             defer gpa.free(tr_owned);
             tr.bytes = tr_owned;
         } else if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16 and tp > 1) {
+            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+                std.debug.print("EXL3 ktile {s}: shape={d}x{d}x{d} k={d} n={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], k, n });
+            }
             // [full k/16 tiles][rank-local n/16 tiles][words]: this rank's K-TILE
             // range (the input dim is full in the pack, rank-sliced in the part).
             const k_tiles = tr.shape[0] / tp;
@@ -437,6 +440,31 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         // Retarget the held handles to the slices; the store's originals stay held.
         svh.bytes = svh_owned;
         svh.shape[0] = n;
+    } else if (tp > 1 and svh.shape[0] == n) {
+        // The pack ships this tensor's svh rank-local (out_proj/o_proj family):
+        // the k axis is still full-width, so slice suh and the k-tile range.
+        if (suh.shape[0] == k * tp) {
+            const suh_owned = try gpa.dupe(u8, suh.bytes[rk * k * 2 ..][0 .. k * 2]);
+            defer gpa.free(suh_owned);
+            suh.bytes = suh_owned;
+            suh.shape[0] = k;
+        }
+        if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16) {
+            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+                std.debug.print("EXL3 ktile {s}: shape={d}x{d}x{d} k={d} n={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], k, n });
+            }
+            const row_bytes2 = tr.shape[2] * 2;
+            const k_tiles = tr.shape[0] / tp;
+            const kt_lo = rk * k_tiles;
+            const kt_bytes = k_tiles * tr.shape[1] * row_bytes2;
+            const tr_rows = try gpa.alloc(u8, kt_bytes);
+            defer gpa.free(tr_rows);
+            @memcpy(tr_rows, tr.bytes[kt_lo * tr.shape[1] * row_bytes2 ..][0 .. kt_bytes]);
+            var tr_local2 = tr;
+            tr_local2.bytes = tr_rows;
+            tr_local2.shape[0] = k_tiles;
+            tr = tr_local2;
+        }
     } else if (svh.shape[0] != n) {
         std.debug.print("EXL3 part {s}: svh shape0={d} want n={d}\n", .{ prefix, svh.shape[0], n });
         return error.UnexpectedTensor;
@@ -502,6 +530,9 @@ fn uploadExl3PartFull(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []
     if (suh.dtype != .f16 or (suh.shape[0] != k and suh.shape[0] != k * tp)) return error.UnexpectedTensor;
     var svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix}));
     if (svh.dtype != .f16) return error.UnexpectedTensor;
+    if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+        std.debug.print("EXL3 part {s}: tr={d}x{d}x{d} suh={d} svh={d} n={d} k={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], suh.shape[0], svh.shape[0], n, k });
+    }
     const per = full_len / tp;
     const row_lo = full_base + rk * per;
     // trellis: [k/16 tiles][n/16 tiles][words] — slice the N-TILE axis (shape[1])
@@ -511,6 +542,9 @@ fn uploadExl3PartFull(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []
     const row_bytes = tr.shape[2] * 2;
     const src_row_stride = tr.shape[1] * row_bytes;
     if (tr.shape[1] >= tile_lo + tiles) {
+        if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+            std.debug.print("EXL3 gather {s}: k_tiles={d} tiles={d} tile_lo={d}\n", .{ prefix, k_tiles, tiles, tile_lo });
+        }
         const tr_rows = try gpa.alloc(u8, k_tiles * tiles * row_bytes);
         defer gpa.free(tr_rows);
         for (0..k_tiles) |kt| {
