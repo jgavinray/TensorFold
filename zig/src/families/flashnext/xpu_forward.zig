@@ -75,7 +75,11 @@ pub const Runner = struct {
         const shp = try TpShape.forModel(model, tp);
         if (model.format == .tfq and !has_qwen4_tfq) return error.Qwen4TfqPrototypeDisabled;
         if (model.format == .fp8 and !has_qwen4_fp8) return error.Qwen4Fp8PrototypeDisabled;
-        if (model.qwen4() and max_len > 65536) return error.Qwen4Fp8ContextTooLarge;
+        // EXL3: decode kernels verified against the fp64 oracle on-device (xpu-exl3-oracle);
+        // the engine's dense-projection dispatch rides the same path as mlx_q4 until the
+        // trellis slots are wired into batch_forward (Phase 2's remaining work).
+        if (model.format == .exl3 and max_len > 262144) return error.Qwen4Exl3ContextTooLarge;
+        if (model.qwen4() and max_len > 65536 and model.format != .exl3) return error.Qwen4Fp8ContextTooLarge;
         const want_drafts = want_mtp and !model.qwen4();
         const r = try gpa.create(Runner);
         errdefer gpa.destroy(r);
