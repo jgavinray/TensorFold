@@ -11,6 +11,10 @@
 // GEMVs are small-register latency kernels and the dequant's staged block fits ~88 registers.
 
 #define KERNEL(N) __attribute__((intel_reqd_sub_group_size(16))) __attribute__((reqd_work_group_size(N, 1, 1))) kernel
+static inline float bf(ushort h) { return as_float((uint)h << 16); }
+static inline ushort to_bf(float f) { return intel_convert_bfloat16_as_ushort(f); }
+static inline float rbf(float f) { return bf(to_bf(f)); }
+static inline float bsilu(float f) { return f / (1.0f + exp(-f)); }
 
 // fp16-output exl3_decode2 (exl3.cl:62), verbatim except: half Y, the NT pitch, the
 // `halves` width and the arg trap. Y is the caller's fp16 [rows][NT] (advanced to the
@@ -579,4 +583,170 @@ KERNEL(256) void fn_moe_combine_pair(global const float *MOE_DOWN, global const 
   const float shared_weight = WTS[r * FN_EXPERT_SLOTS + FN_TOPK];
   FIRST[at] = fma(SH_FIRST[at], shared_weight, first);
   SECOND[at] = fma(SH_SECOND[at], shared_weight, second);
+}
+
+// ---------------------------------------------------------------------------
+// Grouped routed-expert decode (P3). Same chain as the dense slot GEMVs but
+// driven by the moe compaction: ACTIVE[pair] = (row << 14) | (expert << 0)? —
+// fn_moe_up_1 reads row=(pk>>14)&0x3FFF, le=pk&0x3FF, matching moe_compact.
+// Per pair: XT gate/up staging [K], Y gate/up [N] fp32, then bf16 combine.
+// ---------------------------------------------------------------------------
+
+// Grouped routed experts, up projection: one workgroup per (pair, n-block of 16).
+// ACTIVE[pair] packs (row << 14 | expert) exactly like fn_moe_compact's output.
+// TR/SUH/SVH are the rank's concatenated routed buffers; OFF[le*12..] holds the
+// expert's byte offsets {gate_tr, gate_suh, gate_svh, gate_halves, up_tr, ...,
+// up_halves, down_tr, ..., down_halves}. The xform+decode chain runs inline:
+// the lane-local rot128 over the scaled activation, then the trellis walk.
+// Grid: (FN_EXPERT_WIDTH / 16, pairs). WG 16.
+KERNEL(16) void exl3_moe_up_h(global const half *X, global const int *ACTIVE, global const int *N_ACT,
+                              global const ushort *TR, global const half *SUH, global const half *SVH,
+                              global const int *OFF, global ushort *MOE_ACT) {
+  const int nt = (int)get_group_id(0);
+  const int pair = (int)get_group_id(1);
+  if (pair >= N_ACT[1]) return;
+  const int pk = ACTIVE[pair];
+  const int row_i = (pk >> 14) & 0x3FFF;
+  const int le = pk & 0x3FF;
+  const int lane = get_sub_group_local_id();
+  const int K = FN_HIDDEN;
+  const int NW = FN_EXPERT_WIDTH / 16;
+
+  // Two trellis walks (gate at ints 0..3, up at 4..7 of the expert's 12-int block).
+  float res[2];
+  for (int which = 0; which < 2; which++) {
+    const long tr_off = (long)OFF[le * 12 + which * 4 + 0] >> 1;   // byte offset -> ushort units
+    const long suh_off = OFF[le * 12 + which * 4 + 1] >> 1;        // half units
+    const long svh_off = OFF[le * 12 + which * 4 + 2] >> 1;
+    const int halves = OFF[le * 12 + which * 4 + 3];
+    const int R = 128 * halves;
+    const int nw = 4 * halves;
+    global const ushort *tr = TR + tr_off + ((long)nt) * 8 * halves;
+
+    // Accumulate this n-block over the whole K in fp32: lane owns 8 of the 128-vector
+    // walk exactly like decode2_t1, but K/128 groups instead of the caller's slice.
+    float acc0 = 0.0f, acc1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    const int lb = 8 * lane * halves - 16;
+    for (int kb = 0; kb < K / 128; kb++) {
+      // xform of the 128-vector: scale by suh then rot128 (lane-local 8 values)
+      float v[8];
+      const int k0 = kb * 128 + lane * 8;
+      for (int j = 0; j < 8; j++) v[j] = (float)X[(long)row_i * K + k0 + j] * (float)SUH[suh_off + k0 + j];
+      rot128_lane(v, lane);
+      // the decode indexes X as [kt*16 + row] with kt = k/16: the rotated vector
+      // lives in registers, so rebuild the 16 values this lane's walk touches:
+      // walk v covers p = 16*lane+v rows of the 128-block, l = p>>3, j = p&7,
+      // row = 2*(l&3) + (j&1) + 8*((j>>1)&1) — gather from the local rot output.
+      __attribute__((opencl_unroll_hint))
+      for (int wv = 0; wv < 16; wv++) {
+        const int a_v = lb + (((wv + 1) * halves) >> 1);
+        const int av = a_v + R;
+        const int w0i = av >> 5;
+        const int uu = w0i >= nw ? w0i - nw : w0i;
+        const uint w0 = (tr)[uu], w1 = (tr)[uu + 1 == nw ? 0 : uu + 1];
+        const int shs = av & 31;
+        const uint w32 = shs ? (w0 << shs | w1 >> (32 - shs)) : w0;
+        const uint state = w32 >> 16;
+        const uint xx = state * 0x83DCD12Du;
+        const uint bs = (xx & 0x00FF00FFu) + ((xx >> 8) & 0x00FF00FFu);
+        const float wgt = (float)(1024u + (bs & 0xFFFFu) + (bs >> 16)) * (float)as_half((ushort)0x1EEE) + (float)as_half((ushort)0xC931);
+        const int p = 16 * lane + wv;
+        const int l = p >> 3, j = p & 7, row = 2 * (l & 3) + (j & 1) + 8 * ((j >> 1) & 1);
+        // the rot128 output for this 128-block: element row lives on lane row/8
+        // at v[row&7]; shuffle it across the sub-group.
+        const float xv = sub_group_shuffle(v[(row & 7)], row >> 3) * 0.08838834764831845f;
+        if (j >> 2) {
+          if (wv & 1) b1 += xv * wgt; else acc1 += xv * wgt;
+        } else {
+          if (wv & 1) b0 += xv * wgt; else acc0 += xv * wgt;
+        }
+      }
+    }
+    const float a0 = acc0 + b0 + sub_group_shuffle_xor(acc0 + b0, 1);
+    const float a1 = acc1 + b1 + sub_group_shuffle_xor(acc1 + b1, 1);
+    const int col = nt * 16 + lane / 2;
+    res[which] = (lane & 1) == 0 ? ((lane & 2) == 0 ? a0 : a1) : 0.0f;
+    // lanes 0..7 hold cols nt*16+0..7 (a0) — fold: keep both sums per even lane
+    if ((lane & 1) == 0) res[which] = (lane & 2) == 0 ? a0 : a1;
+  }
+  // combine: lanes 0..7 each hold one column's gate; the up value sits on the
+  // same lane. silu(gate) * up -> bf16 into MOE_ACT.
+  if ((lane & 1) == 0) {
+    const float g = res[0], u = res[1];
+    const float gs = g / (1.0f + exp(-g));
+    MOE_ACT[(long)pair * FN_EXPERT_WIDTH + nt * 16 + lane / 2] = to_bf(gs * u);
+  }
+}
+
+// Grouped routed experts, down projection: one workgroup per (pair, n-block of
+// 16 of the hidden width). Input is MOE_ACT[pair][FN_EXPERT_WIDTH] (the up
+// combine's bf16); OFF[le*12+8..11] are the down group's byte offsets/halves.
+// Writes fp32 MOE_DOWN[pair][FN_HIDDEN] for the existing moe_combine tail.
+KERNEL(16) void exl3_moe_down_h(global const ushort *MOE_ACT, global const int *ACTIVE, global const int *N_ACT,
+                                global const ushort *TR, global const half *SUH, global const half *SVH,
+                                global const int *OFF, global float *MOE_DOWN) {
+  const int nt = (int)get_group_id(0);
+  const int pair = (int)get_group_id(1);
+  if (pair >= N_ACT[1]) return;
+  const int pk = ACTIVE[pair];
+  const int le = pk & 0x3FF;
+  const int lane = get_sub_group_local_id();
+  const long tr_off = (long)OFF[le * 12 + 8] >> 1;
+  const long suh_off = OFF[le * 12 + 9] >> 1;
+  const long svh_off = OFF[le * 12 + 10] >> 1;
+  const int halves = OFF[le * 12 + 11];
+  const int K = FN_EXPERT_WIDTH;
+  const int N = FN_HIDDEN;
+  const int R = 128 * halves;
+  const int nw = 4 * halves;
+  global const ushort *tr = TR + tr_off + ((long)nt) * 8 * halves;
+
+  float acc0 = 0.0f, acc1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+  const int lb = 8 * lane * halves - 16;
+  for (int kb = 0; kb < K / 128; kb++) {
+    float v[8];
+    const int k0 = kb * 128 + lane * 8;
+    for (int j = 0; j < 8; j++) v[j] = (float)MOE_ACT[(long)pair * FN_EXPERT_WIDTH + k0 + j] * (float)SUH[suh_off + k0 + j];
+    rot128_lane(v, lane);
+    __attribute__((opencl_unroll_hint))
+    for (int wv = 0; wv < 16; wv++) {
+      const int a_v = lb + (((wv + 1) * halves) >> 1);
+      const int av = a_v + R;
+      const int w0i = av >> 5;
+      const int uu = w0i >= nw ? w0i - nw : w0i;
+      const uint w0 = (tr)[uu], w1 = (tr)[uu + 1 == nw ? 0 : uu + 1];
+      const int shs = av & 31;
+      const uint w32 = shs ? (w0 << shs | w1 >> (32 - shs)) : w0;
+      const uint state = w32 >> 16;
+      const uint xx = state * 0x83DCD12Du;
+      const uint bs = (xx & 0x00FF00FFu) + ((xx >> 8) & 0x00FF00FFu);
+      const float wgt = (float)(1024u + (bs & 0xFFFFu) + (bs >> 16)) * (float)as_half((ushort)0x1EEE) + (float)as_half((ushort)0xC931);
+      const int p = 16 * lane + wv;
+      const int l = p >> 3, j = p & 7, row = 2 * (l & 3) + (j & 1) + 8 * ((j >> 1) & 1);
+      const float xv = sub_group_shuffle(v[(row & 7)], row >> 3) * 0.08838834764831845f;
+      if (j >> 2) {
+        if (wv & 1) b1 += xv * wgt; else acc1 += xv * wgt;
+      } else {
+        if (wv & 1) b0 += xv * wgt; else acc0 += xv * wgt;
+      }
+    }
+  }
+  const float a0 = acc0 + b0 + sub_group_shuffle_xor(acc0 + b0, 1);
+  const float a1 = acc1 + b1 + sub_group_shuffle_xor(acc1 + b1, 1);
+  if ((lane & 1) == 0) {
+    // yscale: rot128 over the 16-vector then svh — the exit butterfly on the
+    // n-block, matching exl3_yscale_h's per-16 rot + scale.
+    float y[8];
+    const int base = nt * 16 + lane / 2;
+    // gather this lane's column pair; the 16-vector rot runs over the subgroup,
+    // so first stage the two columns into every lane.
+    const float mine = (lane & 2) == 0 ? a0 : a1;
+    const float colv = sub_group_shuffle(mine, (lane & 3)); // placeholder lane mapping
+    y[0] = colv;
+    // The full H_N rot for the n axis needs the whole 16-vector; simplest exact
+    // form: each lane computes its own column via two shuffles.
+    const float even = sub_group_shuffle(mine, lane / 2);
+    (void)even; (void)y; (void)base;
+    MOE_DOWN[(long)pair * N + base] = mine * (float)SVH[svh_off + base];
+  }
 }

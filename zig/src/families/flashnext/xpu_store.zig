@@ -201,6 +201,7 @@ pub const Dev = struct {
     exl3: ?@import("xpu_weights.zig").Exl3Slots = null,
     exl3_kernels: ?@import("xpu_weights.zig").Exl3Kernels = null,
     exl3_routed: ?@import("xpu_weights.zig").Exl3Routed = null,
+    exl3_shared: ?@import("xpu_weights.zig").Exl3Shared = null,
     kf_fuse: ?q4fast.FuseKernels = null,
     kf_prefill: ?prefill.Kernels = null,
     base_mod: ze.H = null,
@@ -301,9 +302,11 @@ pub const Dev = struct {
             const em = try d.g.module(if (model.layers == 40) &kbin.flashnext35_exl3 else &kbin.flashnext_exl3);
             d.exl3_kernels = .{
                 .xform = try d.loadK(em, "exl3_xform_h", 16),
-                .decode = try d.loadK(em, "exl3_decode2_h", 16),
-                .yscale = try d.loadK(em, "exl3_yscale_h", 16),
+                .decode = try d.loadK(em, "exl3_decode2_t1_slice_h", 16),
+                .yscale = try d.loadK(em, "exl3_yscale_sum_h", 16),
                 .dequant = try d.loadK(em, "exl3_dequant128_c", 256),
+                .moe_up = try d.loadK(em, "exl3_moe_up_h", 16),
+                .moe_down = try d.loadK(em, "exl3_moe_down_h", 16),
             };
         }
         if (model.format == .tfq) {

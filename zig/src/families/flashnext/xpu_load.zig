@@ -485,6 +485,65 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         });
         // The router ships as plain fp16 dense [experts, hidden], not trellis: the
         // dense router path above already packs it, so no slot here.
+        // The shared expert in the routed format: one always-active expert for the
+        // grouped kernels.
+        {
+            var sb: [288]u8 = undefined;
+            var pb2: [288]u8 = undefined;
+            const sp = try std.fmt.bufPrint(&sb, "{s}.mlp.shared_expert", .{eroot});
+            const names = [_][]const u8{ "gate_proj", "up_proj", "down_proj" };
+            var sh_tr: usize = 0;
+            var sh_suh: usize = 0;
+            var sh_svh: usize = 0;
+            const HeldS = struct { tr: []const u8, suh: []const u8, svh: []const u8, words: u16 };
+            var sheld: [3]HeldS = undefined;
+            for (names, 0..) |nm, hi| {
+                const prefix = try std.fmt.bufPrint(&pb2, "{s}.{s}", .{ sp, nm });
+                var tb: [288]u8 = undefined;
+                const tr = try store.hold(try std.fmt.bufPrint(&tb, "{s}.trellis", .{prefix}));
+                const suh = try store.hold(try std.fmt.bufPrint(&tb, "{s}.suh", .{prefix}));
+                const svh = try store.hold(try std.fmt.bufPrint(&tb, "{s}.svh", .{prefix}));
+                if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
+                const words: u16 = @intCast(tr.shape[tr.rank - 1]);
+                sheld[hi] = .{ .tr = tr.bytes, .suh = suh.bytes, .svh = svh.bytes, .words = words };
+                sh_tr += tr.bytes.len;
+                sh_suh += suh.bytes.len;
+                sh_svh += svh.bytes.len;
+            }
+            const sh_tr_h = try gpa.alloc(u8, sh_tr);
+            defer gpa.free(sh_tr_h);
+            const sh_suh_h = try gpa.alloc(u8, sh_suh);
+            defer gpa.free(sh_suh_h);
+            const sh_svh_h = try gpa.alloc(u8, sh_svh);
+            defer gpa.free(sh_svh_h);
+            var to: usize = 0;
+            var so: usize = 0;
+            var vo: usize = 0;
+            var offs: [12]i32 = undefined;
+            for (sheld, 0..) |hh, hi| {
+                offs[hi * 4 + 0] = @intCast(to);
+                offs[hi * 4 + 1] = @intCast(so);
+                offs[hi * 4 + 2] = @intCast(vo);
+                offs[hi * 4 + 3] = @intCast(hh.words / 8);
+                @memcpy(sh_tr_h[to..][0..hh.tr.len], hh.tr);
+                to += hh.tr.len;
+                @memcpy(sh_suh_h[so..][0..hh.suh.len], hh.suh);
+                so += hh.suh.len;
+                @memcpy(sh_svh_h[vo..][0..hh.svh.len], hh.svh);
+                vo += hh.svh.len;
+            }
+            d.exl3_shared = .{
+                .expert = .{
+                    .gate_tr = @intCast(offs[0]), .gate_suh = @intCast(offs[1]), .gate_svh = @intCast(offs[2]), .gate_words = sheld[0].words,
+                    .up_tr = @intCast(offs[4]), .up_suh = @intCast(offs[5]), .up_svh = @intCast(offs[6]), .up_words = sheld[1].words,
+                    .down_tr = @intCast(offs[8]), .down_suh = @intCast(offs[9]), .down_svh = @intCast(offs[10]), .down_words = sheld[2].words,
+                },
+                .tr = try d.upload(sh_tr_h),
+                .suh = try d.upload(sh_suh_h),
+                .svh = try d.upload(sh_svh_h),
+                .off = try d.upload(std.mem.sliceAsBytes(&offs)),
+            };
+        }
     }
     if (linear) {
         var lp_buf: [160]u8 = undefined;
@@ -608,23 +667,108 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
     const first_e = rk * shp.local_e;
     if (d.model.qwen4()) {
         if (d.model.format == .exl3) {
-            // P3: per-expert trellis groups upload now; the grouped kernel that
-            // consumes them is the next deliverable.
+            // Concatenate every local expert's trellis groups into three device
+            // buffers; the grouped kernel indexes by per-expert byte offsets.
             const experts_list = try gpa.alloc(weights.Exl3RoutedExpert, shp.local_e);
+            var tr_len: usize = 0;
+            var suh_len: usize = 0;
+            var svh_len: usize = 0;
             var rbuf: [288]u8 = undefined;
             var pbuf2: [288]u8 = undefined;
+            const Held3 = struct { tr: []const u8, suh: []const u8, svh: []const u8, words: u16 };
+            var held = try gpa.alloc(Held3, shp.local_e * 3);
+            defer gpa.free(held);
             for (0..shp.local_e) |ei| {
                 const e = first_e + ei;
                 const ep = try std.fmt.bufPrint(&rbuf, "{s}.experts.{d}", .{ mlp_root, e });
-                // separate buffer: exl3Root writes while ep (rbuf) is still its source
-                const eex = try exl3Root(&pbuf2, ep);
-                experts_list[ei] = .{
-                    .gate = try uploadExl3Part(gpa, d, store, try std.fmt.bufPrint(&rbuf, "{s}.gate_proj", .{eex}), d.model.expert_width, d.model.hidden, 0),
-                    .up = try uploadExl3Part(gpa, d, store, try std.fmt.bufPrint(&rbuf, "{s}.up_proj", .{eex}), d.model.expert_width, d.model.hidden, 0),
-                    .down = try uploadExl3Part(gpa, d, store, try std.fmt.bufPrint(&rbuf, "{s}.down_proj", .{eex}), d.model.hidden, d.model.expert_width, 0),
+                const eex = try exl3Root(&pbuf2, ep); // separate buffer: exl3Root reads ep
+                const projections = [_]struct { name: []const u8, hidx: usize }{
+                    .{ .name = "gate_proj", .hidx = ei * 3 + 0 },
+                    .{ .name = "up_proj", .hidx = ei * 3 + 1 },
+                    .{ .name = "down_proj", .hidx = ei * 3 + 2 },
                 };
+                for (projections) |pj| {
+                    const prefix = try std.fmt.bufPrint(&rbuf, "{s}.{s}", .{ eex, pj.name });
+                    const tr = try store.hold(try std.fmt.bufPrint(&pbuf2, "{s}.trellis", .{prefix}));
+                    const suh = try store.hold(try std.fmt.bufPrint(&pbuf2, "{s}.suh", .{prefix}));
+                    const svh = try store.hold(try std.fmt.bufPrint(&pbuf2, "{s}.svh", .{prefix}));
+                    if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
+                    const words: u16 = @intCast(tr.shape[tr.rank - 1]);
+                    held[pj.hidx] = .{ .tr = tr.bytes, .suh = suh.bytes, .svh = svh.bytes, .words = words };
+                    tr_len += tr.bytes.len;
+                    suh_len += suh.bytes.len;
+                    svh_len += svh.bytes.len;
+                }
             }
-            d.exl3_routed = .{ .experts = experts_list, .first = first_e, .count = shp.local_e };
+            const tr_host = try gpa.alloc(u8, tr_len);
+            defer gpa.free(tr_host);
+            const suh_host = try gpa.alloc(u8, suh_len);
+            defer gpa.free(suh_host);
+            const svh_host = try gpa.alloc(u8, svh_len);
+            defer gpa.free(svh_host);
+            var to: usize = 0;
+            var so: usize = 0;
+            var vo: usize = 0;
+            for (0..shp.local_e) |ei| {
+                const gate = held[ei * 3 + 0];
+                const up = held[ei * 3 + 1];
+                const down = held[ei * 3 + 2];
+                experts_list[ei] = .{
+                    .gate_tr = to, .gate_suh = so, .gate_svh = vo,
+                    .gate_words = gate.words,
+                    .up_tr = to + gate.tr.len, .up_suh = so + gate.suh.len, .up_svh = vo + gate.svh.len,
+                    .up_words = up.words,
+                    .down_tr = to + gate.tr.len + up.tr.len,
+                    .down_suh = so + gate.suh.len + up.suh.len,
+                    .down_svh = vo + gate.svh.len + up.svh.len,
+                    .down_words = down.words,
+                };
+                @memcpy(tr_host[to..][0..gate.tr.len], gate.tr);
+                to += gate.tr.len;
+                @memcpy(tr_host[to..][0..up.tr.len], up.tr);
+                to += up.tr.len;
+                @memcpy(tr_host[to..][0..down.tr.len], down.tr);
+                to += down.tr.len;
+                @memcpy(suh_host[so..][0..gate.suh.len], gate.suh);
+                so += gate.suh.len;
+                @memcpy(suh_host[so..][0..up.suh.len], up.suh);
+                so += up.suh.len;
+                @memcpy(suh_host[so..][0..down.suh.len], down.suh);
+                so += down.suh.len;
+                @memcpy(svh_host[vo..][0..gate.svh.len], gate.svh);
+                vo += gate.svh.len;
+                @memcpy(svh_host[vo..][0..up.svh.len], up.svh);
+                vo += up.svh.len;
+                @memcpy(svh_host[vo..][0..down.svh.len], down.svh);
+                vo += down.svh.len;
+            }
+            const off_host = try gpa.alloc(i32, shp.local_e * 12);
+            defer gpa.free(off_host);
+            for (0..shp.local_e) |ei| {
+                const x = experts_list[ei];
+                off_host[ei * 12 + 0] = @intCast(x.gate_tr);
+                off_host[ei * 12 + 1] = @intCast(x.gate_suh);
+                off_host[ei * 12 + 2] = @intCast(x.gate_svh);
+                off_host[ei * 12 + 3] = @intCast(x.gate_words / 8);
+                off_host[ei * 12 + 4] = @intCast(x.up_tr);
+                off_host[ei * 12 + 5] = @intCast(x.up_suh);
+                off_host[ei * 12 + 6] = @intCast(x.up_svh);
+                off_host[ei * 12 + 7] = @intCast(x.up_words / 8);
+                off_host[ei * 12 + 8] = @intCast(x.down_tr);
+                off_host[ei * 12 + 9] = @intCast(x.down_suh);
+                off_host[ei * 12 + 10] = @intCast(x.down_svh);
+                off_host[ei * 12 + 11] = @intCast(x.down_words / 8);
+            }
+            d.exl3_routed = .{
+                .experts = experts_list,
+                .tr = try d.upload(tr_host),
+                .suh = try d.upload(suh_host),
+                .svh = try d.upload(svh_host),
+                .off = try d.upload(std.mem.sliceAsBytes(off_host)),
+                .off_len = shp.local_e * 12,
+                .first = first_e,
+                .count = shp.local_e,
+            };
         } else {
             lw.routed_gate = try weights.experts(gpa, d, store, mlp_root, "gate_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
             lw.routed_up = try weights.experts(gpa, d, store, mlp_root, "up_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
@@ -734,19 +878,27 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
     for (devs, 0..) |*d, rk| {
         out[rk].mixer = try loadHcW(gpa, pool, d, &store, "language_model.model.hyper_connection_mixer", false);
         // The exl3 pack's lm_head is a trellis group; the dense rows load reads a
-        // .weight tensor that doesn't exist. The head slot below replaces it.
-        if (model.format != .exl3) out[rk].head = try uploadRowSlice(gpa, pool, d, &store, "language_model.lm_head", vocab, model.hidden, rk * shp.vocab_per, shp.vocab_per);
+        // .weight tensor that doesn't exist. The head slot below replaces it: the
+        // projection keeps only the geometry so dispatchLinear resolves the slot
+        // (the dense fallback sees an empty w and the exl3 branch handles it).
+        if (model.format != .exl3) {
+            out[rk].head = try uploadRowSlice(gpa, pool, d, &store, "language_model.lm_head", vocab, model.hidden, rk * shp.vocab_per, shp.vocab_per);
+        } else {
+            out[rk].head = .{ .k = model.hidden, .n = shp.vocab_per };
+        }
         out[rk].mtp = null;
         if (model.format == .exl3 and rk == 0) {
             var ebuf: [320]u8 = undefined;
             // lm_head ships as a trellis group at head_bits (12 halves for 6-bit heads)
-            const head_prefix = try std.fmt.bufPrint(&ebuf, "model.language_model.lm_head", .{});
+            // the pack names the head at the top level, not under model.language_model
+            const head_prefix = try std.fmt.bufPrint(&ebuf, "lm_head", .{});
             const head_part = uploadExl3Part(gpa, d, &store, head_prefix, shp.vocab_per, model.hidden, 0) catch |err| switch (err) {
                 error.MissingTensor => null, // some packs keep the head at source precision
                 else => return err,
             };
             if (head_part) |hp| {
-                d.exl3 = .{ .head = .{ .parts = try gpa.dupe(weights.Exl3Part, &.{hp}), .nt = shp.vocab_per } };
+                if (d.exl3 == null) d.exl3 = .{};
+                d.exl3.?.head = .{ .parts = try gpa.dupe(weights.Exl3Part, &.{hp}), .nt = shp.vocab_per };
             }
         }
     }

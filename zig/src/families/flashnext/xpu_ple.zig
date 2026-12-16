@@ -575,6 +575,13 @@ pub const Ngram = struct {
             } else |_| {};
             const loc = try g.hash.locate(ids[i]);
             const row = out[i * dh ..][0..dh];
+            if (g.w.len == 0 or g.w[loc.shard].len == 0) {
+                // The exl3 pack ships its n-gram table as a sidecar that the PLE
+                // phase hasn't wired yet; a zero embedding is the correct neutral
+                // contribution until then.
+                @memset(row, 0);
+                continue;
+            }
             if (g.format == .tfq) {
                 @memcpy(std.mem.sliceAsBytes(row), g.w[loc.shard][loc.local * dh * 2 ..][0 .. dh * 2]);
             } else if (g.format == .fp8) {

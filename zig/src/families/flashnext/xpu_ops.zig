@@ -37,6 +37,12 @@ pub fn linearBf16(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: us
     if (q.n == 0 or rows == 0) return;
     if (d.exl3 != null) {
         if (try @import("xpu_forward_exl3.zig").dispatchLinear(d, q, x, y, rows, false)) return;
+        // No slot covers this geometry: an exl3 projection the slot table doesn't
+        // carry would read a null dense pointer here, so fail loudly instead.
+        if (q.w == null) {
+            std.debug.print("EXL3 missing slot: k={d} n={d} rows={d}\n", .{ q.k, q.n, rows });
+            return error.Exl3ProjectionMissing;
+        }
     }
     if (try q4fast.linear(d, q, x, y, rows, false)) return;
     if (try prefill.linear(d, q, x, y, rows, false)) return;
@@ -221,7 +227,17 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     if (lw.tfq) |weights| return @import("xpu_tfq.zig").forward(d, weights, a.tfq.?, a.picks, a.mixed, @intCast(rows), first_e, local_e);
     try d.launch(ck.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
-    if (rows <= 16) {
+    if (d.model.format == .exl3) {
+        const routed = d.exl3_routed.?;
+        const kerns = d.exl3_kernels.?;
+        const max_grp: u32 = @intCast(@min(rows * d.model.topk, shp.local_e + (rows * d.model.topk) / 32));
+        try d.launch(kerns.moe_up, .{ .x = d.model.expert_width / 16, .y = max_grp }, .{
+            a.mixed, a.active, a.n_act, routed.tr, routed.suh, routed.svh, routed.off, a.moe_act,
+        });
+        try d.launch(kerns.moe_down, .{ .x = d.model.hidden / 16, .y = max_grp }, .{
+            a.moe_act, a.active, a.n_act, routed.tr, routed.suh, routed.svh, routed.off, a.moe_down,
+        });
+    } else if (rows <= 16) {
         const max_p: u32 = @intCast(rows * @min(d.model.topk, shp.local_e));
         try d.launch(d.k.moe_up_1, .{ .x = d.model.expert_width / 16, .y = max_p }, .{
             a.mixed, a.active, a.n_act, lw.routed_gate.w.?, lw.routed_gate.s, lw.routed_gate.b, lw.routed_up.w.?, lw.routed_up.s, lw.routed_up.b, a.moe_act,
@@ -239,7 +255,19 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         });
     }
 
-    if (shp.sh_w > 0) {
+    if (shp.sh_w > 0 and d.model.format == .exl3) {
+        // The shared expert runs through the same grouped kernels: one always-
+        // active pair per row, written into sh_act/sh_out for the combine tail.
+        const shared = d.exl3_shared.?;
+        const kerns = d.exl3_kernels.?;
+        // synthetic ACTIVE: (row << 14 | 0) per row, N_ACT[1] = rows
+        try d.launch(kerns.moe_up, .{ .x = d.model.expert_width / 16, .y = @intCast(rows) }, .{
+            a.mixed, a.shared_active, a.shared_n_act, shared.tr, shared.suh, shared.svh, shared.off, a.sh_act,
+        });
+        try d.launch(kerns.moe_down, .{ .x = d.model.hidden / 16, .y = @intCast(rows) }, .{
+            a.sh_act, a.shared_active, a.shared_n_act, shared.tr, shared.suh, shared.svh, shared.off, a.sh_out,
+        });
+    } else if (shp.sh_w > 0) {
         if (rows <= 16) {
             try d.launch(d.k.moe_sh_up_1, .{ .x = @intCast(shp.sh_w / 16), .y = @intCast(rows) }, .{
                 a.mixed, lw.shared_gate.w.?, lw.shared_gate.s, lw.shared_gate.b, lw.shared_up.w.?, lw.shared_up.s, lw.shared_up.b, a.sh_act, sh_w_i,

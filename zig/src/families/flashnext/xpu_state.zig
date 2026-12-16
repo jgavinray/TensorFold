@@ -131,6 +131,9 @@ pub const RankActs = struct {
     active: *anyopaque = undefined, // [chunk_rows * 10] i32
     exp_grp: *anyopaque = undefined, // [chunk_rows * 10] i32
     n_act: *anyopaque, // [4] i32
+    /// EXL3 shared-expert synthetic compaction: rows of (row << 14) and [1, cap-1]
+    shared_active: *anyopaque = undefined, // [16] i32
+    shared_n_act: *anyopaque = undefined, // [4] i32
     row_list: *anyopaque = undefined, // [chunk_cap * 11] i32
     moe_act: *anyopaque = undefined, // [chunk_cap * 10, 640] bf16
     moe_down: *anyopaque, // [chunk_cap * 10, 2560] f32
@@ -194,6 +197,20 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .proj = try d.allocZero(chunk_cap * max_pw * 2),
         .qsa_shard = try @import("xpu_qsa.zig").allocShard(d, shp, chunk_cap),
         .n_act = try d.allocZero(16),
+        .shared_active = blk: {
+            const cap = 2048;
+            const sa = try d.allocZero(cap * 4);
+            var host: [cap]i32 = undefined;
+            for (0..cap) |i| host[i] = @intCast(i << 14);
+            try d.copyIn(sa, std.mem.sliceAsBytes(&host));
+            break :blk sa;
+        },
+        .shared_n_act = blk: {
+            const sn = try d.allocZero(16);
+            const host = [4]i32{ 1, 15, 0, 0 };
+            try d.copyIn(sn, std.mem.sliceAsBytes(&host));
+            break :blk sn;
+        },
         .moe_down = try d.allocZero(chunk_cap * model.topk * model.hidden * 4),
         .sh_out_second = if (shp.pairedPartials()) try d.allocZero(chunk_cap * model.hidden * 4) else null,
         .split_columns = if (shp.pairedPartials())

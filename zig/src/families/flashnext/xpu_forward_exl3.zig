@@ -344,30 +344,57 @@ pub fn linearSlot(d: *dev.Dev, slot: *const weights.Exl3Slot, x: *anyopaque, y: 
     _ = f32_out; // the GEMV chain writes fp16 y; f32 consumers read it back as fp16 rows (the engine's a.logits contract)
     const kerns = d.exl3_kernels.?;
     const rows_i: i32 = @intCast(rows);
+    var n0: usize = 0;
     for (slot.parts) |p| {
         const xt = p.xt orelse return error.Exl3NoPartStaging;
         const yf = p.yf orelse return error.Exl3NoPartStaging;
         const gx_xform: u32 = @intCast(p.k / 128);
-        try d.launch(kerns.xform, .{ .x = gx_xform, .y = 1 }, .{ x, p.suh, xt, @as(i32, @intCast(p.k)), rows_i });
+        try d.launch(kerns.xform, .{ .x = gx_xform, .y = @intCast(rows) }, .{ x, p.suh, xt, @as(i32, @intCast(p.k)), rows_i });
+        // The slice pair: decode2_t1_slice_h writes fp32 YF [kslices][NT]; the sum
+        // kernel folds the slices, applies the exit rot and svh into fp16 y.
         try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), rows_i, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
-        try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ y, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(slot.nt)), rows_i });
+        // y is pitched at the fused slot's width; this part writes at its column
+        // base n0. The sum kernel indexes Y[row * NT + n] with n local to the part,
+        // so pass the base pointer advanced by n0 halves and the slot pitch.
+        const y_base: *anyopaque = @ptrFromInt(@intFromPtr(y) + n0 * 2);
+        try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 128), .y = @intCast(rows) }, .{ yf, y_base, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(slot.nt)), rows_i, @as(i32, 1) });
+        n0 += p.n;
     }
     return true;
 }
 
 /// Slot lookup by (k, n): the 35B shape gives every fused slot a unique geometry.
 pub fn slotFor(d: *dev.Dev, k: usize, n: usize) ?*const weights.Exl3Slot {
-    const slots = d.exl3 orelse return null;
-    const candidates = [_]*const ?weights.Exl3Slot{ &slots.proj, &slots.out, &slots.shared, &slots.router, &slots.head, &slots.attn_hc, &slots.mlp_hc };
-    for (candidates) |c| {
-        if (c.*) |*s| {
-            var kn: usize = 0;
-            var kk: usize = 0;
-            for (s.parts) |p| {
-                kn += p.n;
-                kk = p.k;
-            }
-            if (kk == k and kn == n) return s;
+    const slots = &(d.exl3.?);
+    const pairs = [_]struct { opt: ?weights.Exl3Slot, idx: u8 }{
+        .{ .opt = slots.proj, .idx = 0 },
+        .{ .opt = slots.out, .idx = 1 },
+        .{ .opt = slots.shared, .idx = 2 },
+        .{ .opt = slots.router, .idx = 3 },
+        .{ .opt = slots.head, .idx = 4 },
+        .{ .opt = slots.attn_hc, .idx = 5 },
+        .{ .opt = slots.mlp_hc, .idx = 6 },
+    };
+    for (pairs) |pr| {
+        const s = pr.opt orelse continue;
+        var kn: usize = 0;
+        var kk: usize = 0;
+        for (s.parts) |p| {
+            kn += p.n;
+            kk = p.k;
+        }
+        if (kk == k and kn == n) {
+            // Return a stable pointer into the dev's slot table, not a copy.
+            return switch (pr.idx) {
+                0 => if (slots.proj != null) &slots.proj.? else unreachable,
+                1 => if (slots.out != null) &slots.out.? else unreachable,
+                2 => if (slots.shared != null) &slots.shared.? else unreachable,
+                3 => if (slots.router != null) &slots.router.? else unreachable,
+                4 => if (slots.head != null) &slots.head.? else unreachable,
+                5 => if (slots.attn_hc != null) &slots.attn_hc.? else unreachable,
+                6 => if (slots.mlp_hc != null) &slots.mlp_hc.? else unreachable,
+                else => unreachable,
+            };
         }
     }
     return null;
@@ -377,6 +404,7 @@ pub fn slotFor(d: *dev.Dev, k: usize, n: usize) ?*const weights.Exl3Slot {
 /// False means no exl3 slot covers this geometry (caller falls through to q4fast).
 pub fn dispatchLinear(d: *dev.Dev, q: anytype, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
     if (rows > 16 or d.exl3 == null) return false;
+
     const slot = slotFor(d, q.k, q.n) orelse return false;
     return linearSlot(d, slot, x, y, rows, f32_out);
 }

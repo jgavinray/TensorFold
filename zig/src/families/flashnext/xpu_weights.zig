@@ -224,20 +224,49 @@ pub const Exl3Kernels = struct {
     decode: ze.H,
     yscale: ze.H,
     dequant: ze.H,
+    moe_up: ze.H,
+    moe_down: ze.H,
 };
 const ze = @import("ze");
 
-/// One routed expert's trellis groups, resident per rank: gate/up (k=hidden,
-/// n=expert_width) share a suh; down (k=expert_width, n=hidden) has its own.
-/// The grouped kernel launches per active expert over these device pointers.
+/// One routed expert's trellis groups as byte offsets into the rank's three
+/// concatenated device buffers (tr/suh/svh). gate/up/down keep their own
+/// trellis groups; suh/svh are per projection per expert.
 pub const Exl3RoutedExpert = struct {
-    gate: Exl3Part,
-    up: Exl3Part,
-    down: Exl3Part,
+    gate_tr: usize,
+    gate_suh: usize,
+    gate_svh: usize,
+    up_tr: usize,
+    up_suh: usize,
+    up_svh: usize,
+    down_tr: usize,
+    down_suh: usize,
+    down_svh: usize,
+    /// trellis word counts per projection (halves = words/8)
+    gate_words: u16,
+    up_words: u16,
+    down_words: u16,
 };
 
 pub const Exl3Routed = struct {
     experts: []Exl3RoutedExpert,
+    /// concatenated device buffers: all experts' trellis / suh / svh bytes
+    tr: *anyopaque,
+    suh: *anyopaque,
+    svh: *anyopaque,
+    /// the same 12-int offset table the kernel walks (count * 12 entries)
+    off: *anyopaque,
+    off_len: usize,
     first: usize, // the rank's first global expert id
     count: usize,
+};
+
+/// The shared expert, expressed in the routed format so the grouped kernels
+/// run it unchanged (one always-active expert).
+pub const Exl3Shared = struct {
+    expert: Exl3RoutedExpert,
+    tr: *anyopaque,
+    suh: *anyopaque,
+    svh: *anyopaque,
+    off: *anyopaque, // 12 ints
 };
