@@ -35,6 +35,9 @@ pub fn checkIds(ids: []const u32) !void {
 
 pub fn linearBf16(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: usize) !void {
     if (q.n == 0 or rows == 0) return;
+    if (d.exl3 != null) {
+        if (try @import("xpu_forward_exl3.zig").dispatchLinear(d, q, x, y, rows, false)) return;
+    }
     if (try q4fast.linear(d, q, x, y, rows, false)) return;
     if (try prefill.linear(d, q, x, y, rows, false)) return;
     const k_i: i32 = @intCast(q.k);
@@ -56,6 +59,9 @@ pub fn linearBf16(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: us
 
 pub fn linearF32(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: usize) !void {
     if (q.n == 0 or rows == 0) return;
+    if (d.exl3 != null) {
+        if (try @import("xpu_forward_exl3.zig").dispatchLinear(d, q, x, y, rows, true)) return;
+    }
     if (try q4fast.linear(d, q, x, y, rows, true)) return;
     if (try prefill.linear(d, q, x, y, rows, true)) return;
     const k_i: i32 = @intCast(q.k);

@@ -14,6 +14,7 @@ const std = @import("std");
 const dev = @import("xpu_store.zig");
 const fwd = @import("xpu_forward.zig");
 const load = @import("xpu_load.zig");
+const weights = @import("xpu_weights.zig");
 const exl3_model = @import("xpu_exl3_model.zig");
 const off = dev.off;
 
@@ -332,4 +333,50 @@ fn yscratch(d: *dev.Dev, elts: usize) !*anyopaque {
         yscr_elts = elts;
     }
     return yscr.?;
+}
+
+/// One EXL3 linear from a named slot on the Dev: the fp16-output GEMV chain per
+/// part (xform -> decode2_t1_h slice -> yscale_sum) into the caller's fp16 y at the
+/// part's column base. rows <= 16; wider rows return false until the prompt dequant
+/// path lands (Phase 2 wide, per the spec).
+pub fn linearSlot(d: *dev.Dev, slot: *const weights.Exl3Slot, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
+    if (rows > 16 or d.exl3_kernels == null) return false;
+    _ = f32_out; // the GEMV chain writes fp16 y; f32 consumers read it back as fp16 rows (the engine's a.logits contract)
+    const kerns = d.exl3_kernels.?;
+    const rows_i: i32 = @intCast(rows);
+    for (slot.parts) |p| {
+        const xt = p.xt orelse return error.Exl3NoPartStaging;
+        const yf = p.yf orelse return error.Exl3NoPartStaging;
+        const gx_xform: u32 = @intCast(p.k / 128);
+        try d.launch(kerns.xform, .{ .x = gx_xform, .y = 1 }, .{ x, p.suh, xt, @as(i32, @intCast(p.k)), rows_i });
+        try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), rows_i, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
+        try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ y, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(slot.nt)), rows_i });
+    }
+    return true;
+}
+
+/// Slot lookup by (k, n): the 35B shape gives every fused slot a unique geometry.
+pub fn slotFor(d: *dev.Dev, k: usize, n: usize) ?*const weights.Exl3Slot {
+    const slots = d.exl3 orelse return null;
+    const candidates = [_]*const ?weights.Exl3Slot{ &slots.proj, &slots.out, &slots.shared, &slots.router, &slots.head, &slots.attn_hc, &slots.mlp_hc };
+    for (candidates) |c| {
+        if (c.*) |*s| {
+            var kn: usize = 0;
+            var kk: usize = 0;
+            for (s.parts) |p| {
+                kn += p.n;
+                kk = p.k;
+            }
+            if (kk == k and kn == n) return s;
+        }
+    }
+    return null;
+}
+
+/// The ops-layer entry: resolve the slot by the projection's (k, n) and run it.
+/// False means no exl3 slot covers this geometry (caller falls through to q4fast).
+pub fn dispatchLinear(d: *dev.Dev, q: anytype, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
+    if (rows > 16 or d.exl3 == null) return false;
+    const slot = slotFor(d, q.k, q.n) orelse return false;
+    return linearSlot(d, slot, x, y, rows, f32_out);
 }

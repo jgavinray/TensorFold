@@ -620,6 +620,16 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
                 return err;
             };
             if (model.format == .tfq) out[rk].layers[l].tfq = packed_weights[rk];
+            if (model.format == .exl3 and l == 0 and rk == 0) {
+                // The slot table is per-dev; layer 0 carries the full geometry and every
+                // layer repeats it (same shapes), so one fill serves the dispatch.
+                const lw0 = out[rk].layers[l];
+                if (d.exl3 == null) d.exl3 = .{};
+                if (lw0.exl3_proj) |v| d.exl3.?.proj = v;
+                if (lw0.exl3_out) |v| d.exl3.?.out = v;
+                if (lw0.exl3_shared) |v| d.exl3.?.shared = v;
+                if (lw0.exl3_router) |v| d.exl3.?.router = v;
+            }
         }
         store.release();
     }
@@ -628,6 +638,18 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
         out[rk].mixer = try loadHcW(gpa, pool, d, &store, "language_model.model.hyper_connection_mixer", false);
         out[rk].head = try uploadRowSlice(gpa, pool, d, &store, "language_model.lm_head", vocab, model.hidden, rk * shp.vocab_per, shp.vocab_per);
         out[rk].mtp = null;
+        if (model.format == .exl3 and rk == 0) {
+            var ebuf: [320]u8 = undefined;
+            // lm_head ships as a trellis group at head_bits (12 halves for 6-bit heads)
+            const head_prefix = try std.fmt.bufPrint(&ebuf, "model.language_model.lm_head", .{});
+            const head_part = uploadExl3Part(d, &store, head_prefix, shp.vocab_per, model.hidden, 0) catch |err| switch (err) {
+                error.MissingTensor => null, // some packs keep the head at source precision
+                else => return err,
+            };
+            if (head_part) |hp| {
+                d.exl3 = .{ .head = .{ .parts = try gpa.dupe(weights.Exl3Part, &.{hp}), .nt = shp.vocab_per } };
+            }
+        }
     }
     store.release();
 

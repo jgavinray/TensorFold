@@ -198,6 +198,8 @@ pub const Dev = struct {
     kf_ctrl: ?ctrl_fast.Kernels = null, // XPU_CTRL_FAST=1 only; null runs main's control kernels
     tfq: ?@import("xpu_tfq.zig").Kernels = null,
     kf_q4: ?q4fast.Q4FastKernels = null,
+    exl3: ?@import("xpu_weights.zig").Exl3Slots = null,
+    exl3_kernels: ?@import("xpu_weights.zig").Exl3Kernels = null,
     kf_fuse: ?q4fast.FuseKernels = null,
     kf_prefill: ?prefill.Kernels = null,
     base_mod: ze.H = null,

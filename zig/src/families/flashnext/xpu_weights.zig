@@ -153,6 +153,11 @@ pub const Exl3Part = struct {
     tr: *anyopaque,
     suh: *anyopaque,
     svh: *anyopaque,
+    /// The part's rotated-activation staging [rows][k] fp16 and its decode output
+    /// staging [rows][n] fp32, allocated at load time (parts are launched serially,
+    /// so one buffer pair per part serves the whole slot).
+    xt: ?*anyopaque = null,
+    yf: ?*anyopaque = null,
     n: usize,
     k: usize,
     n0: usize,
@@ -164,3 +169,48 @@ pub const Exl3Slot = struct {
     parts: []Exl3Part,
     nt: usize, // padded total columns (sum of part n, multiple of 128)
 };
+
+/// The Dev-resident EXL3 slot table: named fused slots with their parts, plus the
+/// fp16 scratch for the prompt dequant path. Filled by the loader at rank init.
+pub const Exl3Slots = struct {
+    proj: ?Exl3Slot = null, // attention/linear input (qkv+z or in_proj)
+    out: ?Exl3Slot = null, // attention output projection
+    shared: ?Exl3Slot = null, // shared expert gate/up/down fused
+    router: ?Exl3Slot = null, // the [experts, hidden] gate
+    head: ?Exl3Slot = null, // lm_head (head_bits wide)
+    attn_hc: ?Exl3Slot = null, // attention hyper-connection down/upmix
+    mlp_hc: ?Exl3Slot = null, // mlp hyper-connection down/upmix
+
+    pub fn slot(self: *const Exl3Slots, name: []const u8) ?*const Exl3Slot {
+        const map = [_]struct { name: []const u8, idx: u8 }{
+            .{ .name = "proj", .idx = 0 }, .{ .name = "out", .idx = 1 },
+            .{ .name = "shared", .idx = 2 }, .{ .name = "router", .idx = 3 },
+            .{ .name = "head", .idx = 4 }, .{ .name = "attn_hc", .idx = 5 },
+            .{ .name = "mlp_hc", .idx = 6 },
+        };
+        for (map) |m| {
+            if (std.mem.eql(u8, m.name, name)) {
+                return switch (m.idx) {
+                    0 => if (self.proj) |*s| s else null,
+                    1 => if (self.out) |*s| s else null,
+                    2 => if (self.shared) |*s| s else null,
+                    3 => if (self.router) |*s| s else null,
+                    4 => if (self.head) |*s| s else null,
+                    5 => if (self.attn_hc) |*s| s else null,
+                    6 => if (self.mlp_hc) |*s| s else null,
+                    else => null,
+                };
+            }
+        }
+        return null;
+    }
+};
+
+/// The EXL3 kernel handles loaded from the flashnext_exl3 image on a device.
+pub const Exl3Kernels = struct {
+    xform: ze.H,
+    decode: ze.H,
+    yscale: ze.H,
+    dequant: ze.H,
+};
+const ze = @import("ze");
