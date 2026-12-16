@@ -1,0 +1,154 @@
+# EXL3 Qwen4-35B-A3B on Intel Arc Pro B70 (TensorFold XPU)
+
+Branch: `xpu-exl3-qwen4` (cut from `main` @ `4f36a3be7`, 2026-12-16).
+Target: serve `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB` (and v1-24GB) on one B70,
+512K-token FP8 KV, `mul1` codebook, mixed widths 2..8 halves (incl. 4.0 bpw).
+
+## Why
+
+You asked for Qwen4-35B-A3B EXL3 4.0 bpw + 512K KV on a B70. No engine serves
+that today: ExLlamaV3 is CUDA/ROCm only, and TensorFold's XPU path admits only
+`mlx_q4`, `fp8`, `tfq` (`xpu_shape.zig:6`) with a 262,144-token serve cap. This
+spec closes that gap inside TensorFold, where every prerequisite already exists
+on the same repo.
+
+## What already exists (evidence)
+
+| Asset | Location | State |
+| --- | --- | --- |
+| Bit-exact EXL3 reference decoder + oracle tests, 27 codebook/width combos | `zig/src/core/exl3_format.zig` (449 L) | On main, upstream-owned |
+| EXL3 OpenCL decode GEMV kernels for Xe2 (mul1) — fp32 probe + fp16 forward twins, Hadamard fused, dequant path | `origin/xpu-exl3-eaq: zig/kernels/xpu/qwen27/exl3.cl` (338 L), `exl3_h.cl` (526 L) | **Proven on this B70 pair, Oct 2026, "stock EXL3 packs end-to-end" (commit `b76c9b558`)** |
+| XPU loader admission for EXL3 (mixed bits per fused part, dense a/b gates, trellis head, refusal naming) | `origin/xpu-exl3-eaq: zig/src/xpu/load.zig` (+258 L), `exl3_model.zig` (254 L), `forward_exl3.zig` (209 L) | Same branch; wired to the retired `qwen27` runner |
+| fp64 fidelity sites + teacher-forced receipts for EXL3 on XPU | `origin/xpu-exl3-eaq: zig/src/xpu/fp64_ref.zig` (+383 L) | Same branch |
+| Qwen4-35B-A3B shape on the flashnext XPU engine (`FN_SHAPE_35`: D 2048, 256 experts, MoE 512, wide 8192) | `zig/kernels/xpu/flashnext/fn_q4_fast.cl:8-22` | On main, serving FP8/MLX4/TFQ today |
+| TP=1/2/4 XPU machinery, DPAS kernels, KV pool, prompt cache, MTP draft on XPU | `zig/src/families/flashnext/xpu_*.zig` (14.3K L), `fn_dpas.cl` | On main |
+| Qwen4 EXL3 checkpoint reader (trellis/suh/svh/mul1-mcg markers, sidecar n-gram, K4/K8 golden gates) | `zig/src/families/qwen4/exl3_checkpoint.zig` (106 L) | On main, CUDA/Metal consumers |
+| Metal + CUDA EXL3 serving of `qwen4_moe` | `zig/src/families/qwen4/metal_exl3_nax.zig` (35.8K), `cuda_exl3.zig` (308 L) | On main — the cross-check oracle for numerics |
+
+So the honest estimate is not "write an EXL3 backend" (2–4 weeks). It is
+"re-base the proven Oct EXL3 XPU kernels from the retired qwen27 runner onto the
+flashnext XPU engine, then extend to qwen4_moe's MoE expert path." That is
+nearer 3–7 focused days for decode-first serving, with the MoE grouped-expert
+kernel as the one genuinely new piece.
+
+## Checkpoint facts that shape the work
+
+From `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB`:
+- `model_type: qwen4_moe` / `qwen4_moe_text` (NOT `qwen4_exp` — the flashnext XPU
+  family's type). `config.zig:88-92` already parses both; the flashnext XPU
+  admission gate does not admit the moe type yet.
+- `quantization_config: {quant_method: exl3, head_bits: 6, mtp_bits: 4,
+  codebook: mul1}`; per-tensor widths are mixed (read from each tile's
+  `16 * bits` word count, never from config — `exl3_format.zig` trap #1).
+- Tensor layout: `model.language_model.layers.N...` with `.trellis/.suh/.svh/.mul1`
+  groups; 31,759 trellis tensors + 96,259 plain. The flashnext XPU loader reads
+  `language_model.model.layers.N...` (`xpu_load.zig:516-550`) — a prefix map is
+  needed (qwen4 family's reader already canonicalizes these names for CUDA/Metal).
+- n-gram: separate `ngram_embedding.safetensors` sidecar (v2 packs it quantized);
+  `exl3_checkpoint.zig` sidecarMetadata admits K4/K8 only.
+- Vision tower ships at source precision (0.83 GiB) — skip, as the Oct loader did.
+
+## Phases
+
+Each phase ends in a green check before the next starts (sequence-verifiable
+units). Nothing opens the serve path until Phase 3 passes its receipts.
+
+### Phase 0 — Base and oracle (half day)
+
+- Branch `xpu-exl3-qwen4` (done: created).
+- Port the oracle test: decode one real 128×128 mul1 tile from the v2-24GB
+  checkpoint with `core/exl3_format.zig` against the Oct `exl3.cl` decode path
+  compiled standalone (no engine), on-device. The Oct branch's
+  `exl3_projection_oracle.zig` + `exl3_ngram_fixture` pattern carries over.
+- **Accept:** on-device tile decode bit-equal to the CPU oracle, print as
+  receipt. `zig build xpu-tests` green.
+
+### Phase 1 — Checkpoint admission on XPU (1 day)
+
+- Add `exl3` to `xpu_shape.zig` `Format` (4th variant) with a
+  `MatrixSpec` table per fused part (mixed widths allowed; the Oct loader's
+  part-table pattern ports as-is).
+- Prefix map `model.language_model.*` → the flashnext loader's
+  `language_model.model.*` in one place (`xpu_checkpoint.zig`).
+- Reject-with-name for: non-mul1 half-bit widths outside 2..16 halves, missing
+  suh/svh, qwen4_exp-type confusion, vision tensors (skip list), non-mul1/mcg
+  markers.
+- **Accept:** `--check-checkpoint` on the downloaded v2-24GB prints the full
+  part inventory (bits per part, head 6, mtp 4) and refuses cleanly on a
+  corrupted tensor. Existing mlx/fp8/tfq paths still pass their tests.
+
+### Phase 2 — Decode path on the 35B shape (2–3 days)
+
+- Bring `exl3_h.cl` (fp16-output decode2/t1/dequant128) into the flashnext
+  kernel image as a new `fn_exl3.cl` include; register blobs in
+  `kernels.zig`; keep the file's own ocloc flags (no `-cl-intel-256-GRF-per-thread`
+  — the Oct header documents why: 88-register DPAS tile).
+- Wire `forward_exl3.zig` into `xpu_forward.zig`'s dispatch behind the new
+  format; dense projections first (QKV, HC down/upmix, router, shared expert,
+  LM head via trellis head path at head_bits 6).
+- Re-use the engine's existing DPAS3 GDN prefill, QSA, logits, topk kernels
+  unchanged — they are format-blind.
+- **Accept:** single-stream greedy decode on B70, `--teacher-forced` receipt:
+  token IDs byte-equal to the Metal engine's output for the same prompt set
+  (Metal is the on-repo oracle; CUDA if available). Log tok/s.
+
+### Phase 3 — Routed experts + MTP (2–3 days)
+
+- The one new kernel: grouped routed experts from EXL3 tiles. The Oct branch
+  never needed it (27B is dense). Port the Metal `experts_exl3.metal` +
+  `metal_exl3_nax.zig` route/rotate/gather contract into the XPU MoE slot
+  structure (`fn_moe_head.cl`'s `moe_compact` → expert slot kernels), per
+  (token, expert) pair, rows via the existing 8-row row-walk pattern.
+- MTP head: mtp_bits 4 from the checkpoint; the XPU engine's MTP drafter
+  (`xpu_engine.zig` `mtp: true`, `mtp_drafts 6`) loads it through the same
+  EXL3 path; PLE n-gram sidecar loads through `exl3_checkpoint.sidecarMetadata`
+  (K4/K8 only — the v2 sidecar must be one of those, verify at download).
+- **Accept:** teacher-forced equality vs Metal on a 64-prompt set including
+  tool calls; MTP acceptance length logged; `--verify-pack` receipt.
+
+### Phase 4 — Serve, 512K KV, concurrency (1–2 days)
+
+- Lift the serve context cap: the 262,144 cap lives in the XPU serve admission;
+  make it checkpoint-`max_position_embeddings`-aware (1,048,576) with an
+  explicit VRAM feasibility gate (KV math: 10 full layers × 2 kv-heads × 256
+  dim × 1 B fp8/token = 10 KiB/token → 512K = 5.0 GiB; refuse at launch when
+  weights+KV+vision exceed the 0.94-util budget, printing the arithmetic).
+- FP8 KV flag through to the attention path (the XPU attn kernels are
+  dtype-parameterized already; verify, don't assume).
+- **Accept:** `serve --context 524288` starts on one B70 with the v2-24GB
+  checkpoint, health endpoint green, one 512K synthetic-prompt TTFT receipt,
+  128K×6 and 256K×3 concurrency smoke tests pass.
+
+### Phase 5 — Bench + landing (1 day)
+
+- Benchmark per the repo's own contract: same-machine side-by-side vs the FP8
+  path on this card, 0.5k–256k prompts, greedy, median of 5; prefill, decode,
+  TTFT. Record against the Oct branch's EXL3 GEMV numbers as sanity.
+- CHANGELOG line, THIRD_PARTY_NOTICES ExLlamaV3 entry (already present,
+  extend), PR up.
+
+## Total estimate (evidence-based)
+
+- **Decode-first serve: 3–4 days.** Critical path = Phase 2's flashnext
+  integration; the kernels themselves are proven on this exact card model.
+- **Full (MoE experts + MTP + 512K): 7–9 days.** Phase 3's grouped-expert
+  kernel is the largest single unknown (~1.5–2 days) — it is the only piece
+  with no Oct-branch precedent on XPU, but has two complete reference
+  implementations on the same repo to port from and an oracle to verify
+  against.
+- Risks, named: (1) flashnext engine's fused-step kernels assume affine
+  weight layouts in 3 places — the fused HC sublayers (`fn_fuse_fast.cl`)
+  need an EXL3 branch or a non-fused fallback path; (2) mixed-width tensors
+  defeat kernel specialization — the Oct loader's part-table dispatch is the
+  mitigation, at some launch-overhead cost vs FP8; (3) Trellis decode at 4 bpw
+  will land well below the FP8 path's tok/s — expect roughly DRAM-bound
+  ~55–70% of FP8 throughput per the Oct branch's measured decode rates.
+
+## Out of scope
+
+- Engram re-quantization tooling (v2's quantized sidecar is admitted read-only).
+- GGUF or NVFP4 on XPU.
+- ExLlamaV3 or TabbyAPI on Intel — dead ends, not pursued.
+- 1M-token context (KV at BF16 20 GiB does not fit with 4.0 bpw weights; FP8
+  1M = 10 GiB fits only if vision + MTP stay resident under 2 GiB — gate it,
+  don't promise it).
