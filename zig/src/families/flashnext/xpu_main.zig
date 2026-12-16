@@ -339,7 +339,8 @@ fn teacherForced(e: *Engine, prompt: []const u32, labels: []const u32) !void {
 fn sweepChunks(e: *Engine, prompt_len: usize, steps: usize) !void {
     const ids = try gpa.alloc(u32, prompt_len);
     defer gpa.free(ids);
-    for (ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % 200000);
+    const id_mod = @import("sys").environment.read(u32, "XPU_SWEEP_ID_MOD", 200000) catch 200000;
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 7919 + 13) % id_mod);
     const ref = try gpa.alloc(u32, steps);
     defer gpa.free(ref);
     const got = try gpa.alloc(u32, steps);
