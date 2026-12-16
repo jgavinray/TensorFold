@@ -431,6 +431,12 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         } else if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16 and tp > 1) {
             if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
                 std.debug.print("EXL3 ktile {s}: shape={d}x{d}x{d} k={d} n={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], k, n });
+                var snan: usize = 0;
+                for (0..@min(suh.bytes.len / 2, 4096)) |i| {
+                    const b: u16 = std.mem.readInt(u16, suh.bytes[i * 2 ..][0..2], .little);
+                    if ((b >> 10) & 0x1F == 0x1F and b & 0x3FF != 0) snan += 1;
+                }
+                std.debug.print("EXL3 suhnan {s} rk={d}: nan={d} of {d}\n", .{ prefix, rk, snan, @min(suh.bytes.len / 2, 4096) });
             }
             if (rk == 0 and std.mem.indexOf(u8, prefix, "layers.0.linear_attn.out_proj") != null and @import("sys").environment.read(bool, "XPU_OUTPROJ_AB", false) catch false) {
                 const words_ab = tr.shape[2];
@@ -561,10 +567,21 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
             std.debug.print("AB {s} rk={d}: checked={d} mismatches={d} worst={d:.6}\n", .{ prefix, rk, checked, mismatches, worst });
         }
         if (suh.shape[0] == k * tp) {
+            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+                std.debug.print("EXL3 suhsrc {s} rk={d}: b0..7={x:0>16}\n", .{ prefix, rk, std.mem.readInt(u64, suh.bytes[0..8], .little) });
+            }
             const suh_owned = try gpa.dupe(u8, suh.bytes[rk * k * 2 ..][0 .. k * 2]);
             defer gpa.free(suh_owned);
             suh.bytes = suh_owned;
             suh.shape[0] = k;
+        }
+        if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+            var snan: usize = 0;
+            for (0..@min(suh.bytes.len / 2, 4096)) |i| {
+                const b: u16 = std.mem.readInt(u16, suh.bytes[i * 2 ..][0..2], .little);
+                if ((b >> 10) & 0x1F == 0x1F and b & 0x3FF != 0) snan += 1;
+            }
+            std.debug.print("EXL3 suhnan {s} rk={d}: nan={d} of {d}\n", .{ prefix, rk, snan, @min(suh.bytes.len / 2, 4096) });
         }
         if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16) {
 
