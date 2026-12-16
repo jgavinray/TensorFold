@@ -160,6 +160,12 @@ units). Nothing opens the serve path until Phase 3 passes its receipts.
   will land well below the FP8 path's tok/s — expect roughly DRAM-bound
   ~55–70% of FP8 throughput per the Oct branch's measured decode rates.
 
+### Session 3 status (Dec 15)
+- Ops dispatch, dev slot table, kernel handles, per-part staging, the PLE exl3 gate, and fp16 glue conversion all landed (commits 29dbd8928..efd921fd1).
+- The serve smoke loads every dense/attention/HC/router tensor on-device and stops at a named `Exl3RoutedExpertsPending` gate: the routed experts ship as 256x3 per-expert trellis groups that only Phase 3's grouped kernel can run.
+- Two image facts pinned down: `fn_moe_combine_pair`/`fn_split_columns` are FP8-guarded (duplicated into fn_exl3.cl with SHAPE_35 fallbacks), and flashnext_fp8.bin builds only under -Dxpu-qwen4-fp8-experimental — never open it from the exl3 path.
+- Next session starts inside Phase 3: the grouped routed-expert trellis kernel, then MTP + sidecar, then the receipt.
+
 ## Out of scope
 
 - Engram re-quantization tooling (v2's quantized sidecar is admitted read-only).
