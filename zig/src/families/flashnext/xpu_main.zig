@@ -351,11 +351,18 @@ fn sweepChunks(e: *Engine, prompt_len: usize, steps: usize) !void {
     for ([_]u32{ first_chunk, 1024, 512, 256, 256, 512, 1024, 2048 }) |chunk| {
         if (chunk > cap) continue;
         e.solo_rows = chunk;
-        try e.reset();
+        // XPU_SWEEP_NORESET=1: skip the reset between trials (the chunk change only).
+        if (!(@import("sys").environment.read(bool, "XPU_SWEEP_NORESET", false) catch false)) try e.reset();
         const start = eng.nowSec();
         try prefillPlain(e, ids);
         const first = eng.nowSec();
         got[0] = try e.argmax();
+        {
+            var v_out: [64]f32 = undefined;
+            var id_out: [64]u32 = undefined;
+            try e.rowCandidates(0, 3, &v_out, &id_out);
+            std.debug.print("trial{d} post-prefill top3: {d}:{d:.2} {d}:{d:.2} {d}:{d:.2}\n", .{ n + 1, id_out[0], v_out[0], id_out[1], v_out[1], id_out[2], v_out[2] });
+        }
         for (1..steps) |j| {
             try e.stepRow(got[j - 1]);
             got[j] = try e.argmax();
@@ -370,6 +377,12 @@ fn sweepChunks(e: *Engine, prompt_len: usize, steps: usize) !void {
             for (ref, got, 0..) |rv, gv, i| {
                 if (rv != gv) {
                     std.debug.print("sweep mismatch at step {d}: ref={d} got={d}\n", .{ i, rv, gv });
+                    var v_out: [64]f32 = undefined;
+                    var id_out: [64]u32 = undefined;
+                    e.rowCandidates(0, 5, &v_out, &id_out) catch {};
+                    std.debug.print("top5:", .{});
+                    for (0..5) |k| std.debug.print(" {d}:{d:.1}", .{ id_out[k], v_out[k] });
+                    std.debug.print("\n", .{});
                     break;
                 }
             }
