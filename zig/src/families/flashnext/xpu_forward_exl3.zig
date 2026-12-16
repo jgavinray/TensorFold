@@ -403,7 +403,12 @@ pub fn slotFor(d: *dev.Dev, k: usize, n: usize) ?*const weights.Exl3Slot {
 /// The ops-layer entry: resolve the slot by the projection's (k, n) and run it.
 /// False means no exl3 slot covers this geometry (caller falls through to q4fast).
 pub fn dispatchLinear(d: *dev.Dev, q: anytype, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
-    if (rows > 16 or d.exl3 == null) return false;
+    if (rows > 16 or d.exl3 == null) {
+        if (d.exl3 != null and rows > 16 and q.w == null and q.k == 0 and q.n == 0) {
+            std.debug.print("EXL3: empty projection at rows={d} reaches the ops layer\n", .{rows});
+        }
+        return false;
+    }
 
     const slot = slotFor(d, q.k, q.n) orelse return false;
     return linearSlot(d, slot, x, y, rows, f32_out);
