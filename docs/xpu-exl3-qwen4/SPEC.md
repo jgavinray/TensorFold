@@ -164,7 +164,11 @@ units). Nothing opens the serve path until Phase 3 passes its receipts.
 - Ops dispatch, dev slot table, kernel handles, per-part staging, the PLE exl3 gate, and fp16 glue conversion all landed (commits 29dbd8928..efd921fd1).
 - The serve smoke loads every dense/attention/HC/router tensor on-device and stops at a named `Exl3RoutedExpertsPending` gate: the routed experts ship as 256x3 per-expert trellis groups that only Phase 3's grouped kernel can run.
 - Two image facts pinned down: `fn_moe_combine_pair`/`fn_split_columns` are FP8-guarded (duplicated into fn_exl3.cl with SHAPE_35 fallbacks), and flashnext_fp8.bin builds only under -Dxpu-qwen4-fp8-experimental — never open it from the exl3 path.
-- Next session starts inside Phase 3: the grouped routed-expert trellis kernel, then MTP + sidecar, then the receipt.
+### Session 4 status (Dec 15, later)
+- The full checkpoint loads (21.9 GiB resident, 24s warm-cache load), and the grouped routed-expert kernels exist and are wired end to end: moeRank branches for exl3, the shared expert rides a synthetic one-expert compaction, the combine tail stays format-independent.
+- Loader additions: per-layer-kind slots (GDN vs the every-4th full-attention layer), the top-level lm_head trellis slot, per-expert concatenated trellis buffers + 12-int offset tables, fp16 glue conversion at every remaining site, and a zero-fill PLE n-gram gate.
+- Open fault: the first on-device slot chain (head, rows=1) kills the device (0x70000001). Bisected on the host: dispatch args verify, slotFor lifetime fixed, and the fault persists with the decode and yscale launches disabled — it is inside the chain kernels themselves (activation dtype fp16-vs-bf16 is the prime suspect: the chain reads X as half, the engine's a.mixed is bf16). Next session opens with a device-side debug of exl3_xform_h and the dtype decision.
+- MoE launch shapes and the offset-table contract are pinned; the numerics gate (teacher-forced receipt) follows the fault fix.
 
 ## Out of scope
 
