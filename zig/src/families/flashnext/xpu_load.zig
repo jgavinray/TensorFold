@@ -77,6 +77,13 @@ pub const ColumnProjection = struct {
 
 pub const LayerW = struct {
     tfq: ?@import("xpu_tfq.zig").Weights = null,
+    exl3_proj: ?weights.Exl3Slot = null,
+    exl3_out: ?weights.Exl3Slot = null,
+    exl3_shared: ?weights.Exl3Slot = null,
+    exl3_router: ?weights.Exl3Slot = null,
+    exl3_head: ?weights.Exl3Slot = null,
+    exl3_attn_hc: ?weights.Exl3Slot = null,
+    exl3_mlp_hc: ?weights.Exl3Slot = null,
     linear: bool,
     with_ple: bool,
     attn_hc: HcW,
@@ -308,6 +315,56 @@ fn packRouterTiles(gpa: std.mem.Allocator, d: *Dev, router_host: []const u16) !*
     return d.upload(std.mem.sliceAsBytes(packed_r));
 }
 
+
+/// The checkpoint's EXL3 tensor prefix for a layer (the checkpoint ships
+/// model.language_model.layers.N; the flashnext loader's root is its mlx twin).
+fn exl3Root(buf: []u8, root: []const u8) ![]const u8 {
+    // root: language_model.model.layers.N -> model.language_model.layers.N
+    const rest = std.mem.lastIndexOf(u8, root, "layers.") orelse return error.UnexpectedTensor;
+    return std.fmt.bufPrint(buf, "model.language_model.{s}", .{root[rest..]});
+}
+
+fn uploadExl3Part(d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, n0: usize) !weights.Exl3Part {
+    var buf: [320]u8 = undefined;
+    const tr = try store.hold(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}));
+    if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
+    const words = tr.shape[tr.rank - 1];
+    if (words < 16 or words > 128 or words % 8 != 0) return error.UnexpectedTensor;
+    const halves: u16 = @intCast(words / 8);
+    const suh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.suh", .{prefix}));
+    if (suh.dtype != .f16 or suh.shape[0] != k) return error.UnexpectedTensor;
+    const svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix}));
+    if (svh.dtype != .f16 or svh.shape[0] != n) return error.UnexpectedTensor;
+    _ = try store.hold(try std.fmt.bufPrint(&buf, "{s}.mul1", .{prefix}));
+    return .{
+        .tr = try d.upload(tr.bytes),
+        .suh = try d.upload(suh.bytes),
+        .svh = try d.upload(svh.bytes),
+        .n = n,
+        .k = k,
+        .n0 = n0,
+        .halves = halves,
+    };
+}
+
+/// One fused EXL3 slot from a list of (name, n, k) parts; parts stack on N.
+fn uploadExl3Slot(gpa: std.mem.Allocator, d: *Dev, store: *Store, root_exl3: []const u8, parts: []const struct { name: []const u8, n: usize, k: usize }) !weights.Exl3Slot {
+    var out: std.ArrayList(weights.Exl3Part) = .empty;
+    errdefer out.deinit(gpa);
+    var buf: [320]u8 = undefined;
+    var n0: usize = 0;
+    var nt: usize = 0;
+    for (parts) |p| {
+        const prefix = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ root_exl3, p.name });
+        const part = try uploadExl3Part(d, store, prefix, p.n, p.k, n0);
+        try out.append(gpa, part);
+        n0 += p.n;
+        nt += p.n;
+    }
+    nt = std.mem.alignForward(usize, nt, 128);
+    return .{ .parts = try out.toOwnedSlice(gpa), .nt = nt };
+}
+
 fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, root: []const u8, linear: bool, with_ple: bool, shp: TpShape, rk: usize) !LayerW {
     var buf: [256]u8 = undefined;
     var pbuf: [256]u8 = undefined;
@@ -353,6 +410,27 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
     };
 
     const attention_rank = if (shp.reducesAttention()) rk else 0;
+    if (d.model.format == .exl3) {
+        var ebuf: [256]u8 = undefined;
+        const eroot = try exl3Root(&ebuf, root);
+        // fused attention input (qkv + z) as one slot; out projection; HC down/upmix;
+        // shared expert gate/up; routed down. Part n/k from the shape, same as fp8's.
+        lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, &.{
+            .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp), .k = d.model.hidden },
+            .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden },
+        });
+        lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, &.{
+            .{ .name = "linear_attn.out_proj", .n = d.model.hidden, .k = full_v_attn(shp) },
+        });
+        lw.exl3_shared = try uploadExl3Slot(gpa, d, store, eroot, &.{
+            .{ .name = "mlp.shared_expert.gate_proj", .n = d.model.expert_width, .k = d.model.hidden },
+            .{ .name = "mlp.shared_expert.up_proj", .n = d.model.expert_width, .k = d.model.hidden },
+            .{ .name = "mlp.shared_expert.down_proj", .n = d.model.hidden, .k = d.model.expert_width },
+        });
+        lw.exl3_router = try uploadExl3Slot(gpa, d, store, eroot, &.{
+            .{ .name = "mlp.gate", .n = d.model.experts, .k = d.model.hidden },
+        });
+    }
     if (linear) {
         var lp_buf: [160]u8 = undefined;
         const lp = try std.fmt.bufPrint(&lp_buf, "{s}.linear_attn", .{root});
@@ -578,4 +656,12 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
     }
 
     for (devs) |*d| d.dropStaging();
+}
+
+fn full_qk_attn(shp: TpShape) usize {
+    return shp.nk * 128;
+}
+
+fn full_v_attn(shp: TpShape) usize {
+    return shp.nv * 128;
 }

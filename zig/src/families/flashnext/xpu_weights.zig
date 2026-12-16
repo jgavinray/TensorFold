@@ -146,3 +146,21 @@ test "Xe2 compact tiles retain code bytes, packed pairs and the tail column" {
         try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, tiled[16 * 64 + 4 ..][0..4]);
     }
 }
+
+/// One EXL3 trellis part of a fused slot: the device pointers the decode kernels
+/// launch with (fn_exl3.cl PartDesc), the part's columns [n0, n0 + n) and width.
+pub const Exl3Part = struct {
+    tr: *anyopaque,
+    suh: *anyopaque,
+    svh: *anyopaque,
+    n: usize,
+    k: usize,
+    n0: usize,
+    halves: u16,
+};
+
+/// A fused slot's EXL3 weights: the parts cover the slot's whole N column range.
+pub const Exl3Slot = struct {
+    parts: []Exl3Part,
+    nt: usize, // padded total columns (sum of part n, multiple of 128)
+};
