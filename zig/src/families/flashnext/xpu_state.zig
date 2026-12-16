@@ -376,6 +376,13 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
             try d.zeroBuf(rs.state[li], st_b);
         }
         try d.zeroBuf(rs.ple_tail, ple_tail_n * r.shp.model.wide() * 2);
+        try d.zeroBuf(rs.saved_ple_nrow, max_verify_rows * r.shp.model.wide() * 2);
+        try d.zeroBuf(rs.last_streams, r.shp.model.wide() * 2);
+        try d.zeroBuf(rs.verify_streams, max_verify_rows * r.shp.model.wide() * 2);
+        for (0..r.shp.model.linear()) |li| {
+            try d.zeroBuf(rs.saved_proj[li], max_verify_rows * r.shp.gdn_pw * 2);
+            try d.zeroBuf(rs.tmp_state[li], st_b);
+        }
         // The attention KV, indexer cache and pooled scratch hold the previous
         // cycle's decode rows; a fresh cycle must not read them. Windowed to the
         // rows a decode cycle can touch (the full-cap zero trips the driver).

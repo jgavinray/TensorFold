@@ -95,6 +95,28 @@ pub fn main(init: std.process.Init) !void {
     if (teacher) {
         if (steps == 0 or steps >= file_ids.items.len or file_ids.items.len > ctx) return error.InvalidTeacherForcedFixture;
         const twice = @import("sys").environment.read(bool, "XPU_TEACHER_TWICE", false) catch false;
+        const self_feed = @import("sys").environment.read(bool, "XPU_TEACHER_SELF", false) catch false;
+        if (self_feed) {
+            // Teacher-forced prefill, then decode fed by the model's own argmax
+            // (the sweep's exact decode pattern, in the receipt's harness).
+            try e.reset();
+            try prefillPlain(e, file_ids.items[0..steps]);
+            var prev = try e.argmax();
+            for (0..steps) |j| {
+                var top: [64]f32 = undefined;
+                var ids2: [64]u32 = undefined;
+                try e.candidates(2, &top, &ids2);
+                std.debug.print("self step={d} top={d} logit={d:.3} logits={x:0>16}\n", .{ j, ids2[0], top[0], std.hash.XxHash64.hash(0, blk: {
+                    const lg = try gpa.alloc(f32, e.vocab());
+                    defer gpa.free(lg);
+                    try e.fetchLogits(lg);
+                    break :blk std.mem.sliceAsBytes(lg);
+                }) });
+                try e.stepRow(prev);
+                prev = try e.argmax();
+            }
+            return;
+        }
         try teacherForced(e, file_ids.items[0..steps], file_ids.items[steps..]);
         if (twice) {
             std.debug.print("=== second cycle ===\n", .{});
@@ -252,7 +274,10 @@ fn runIncrementalSweep(e: *Engine, lens: []const usize, steps: usize) !void {
 }
 
 fn prefillPlain(e: *Engine, prompt_ids: []const u32) !void {
-    const step: usize = e.solo_rows;
+    // XPU_PREFILL_SLICE: cap the per-pass row count (the per-row exl3 chain is
+    // deterministic at small widths; the wide launch storm is not yet).
+    const slice = @import("sys").environment.read(u32, "XPU_PREFILL_SLICE", 0) catch 0;
+    const step: usize = if (slice > 0) @min(@as(usize, slice), e.solo_rows) else e.solo_rows;
     e.draftPromptLen(prompt_ids.len);
     defer e.draftPromptLen(0);
     var t: usize = 0;
@@ -355,7 +380,12 @@ fn sweepChunks(e: *Engine, prompt_len: usize, steps: usize) !void {
     var n: usize = 0;
     const env = @import("sys").environment;
     const first_chunk: u32 = if (env.read(u32, "XPU_SWEEP_FIRST", 2048) catch 2048 == 1024) 1024 else 2048;
-    for ([_]u32{ first_chunk, 1024, 512, 256, 256, 512, 1024, 2048 }) |chunk| {
+    const fixed_chunk: u32 = env.read(u32, "XPU_SWEEP_FIXED", 0) catch 0;
+    var chunk_list = [_]u32{ first_chunk, 1024, 512, 256, 256, 512, 1024, 2048 };
+    if (fixed_chunk > 0) {
+        for (&chunk_list) |*c| c.* = fixed_chunk;
+    }
+    for (chunk_list) |chunk| {
         if (chunk > cap) continue;
         e.solo_rows = chunk;
         // XPU_SWEEP_NORESET=1: skip the reset between trials (the chunk change only).
