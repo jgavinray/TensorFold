@@ -385,6 +385,21 @@ pub const Runner = struct {
             if (r.tp > 1) {
                 const d0 = &r.devs[0];
                 const dst_base = r.acts[0].logits_bf16.?;
+                if (@import("sys").environment.read(bool, "XPU_TP2_PROBE", false) catch false) {
+                    for (0..r.tp) |rk| {
+                        const d = &r.devs[rk];
+                        const a = &r.acts[rk];
+                        if (d.staging.len == 0) {
+                            const cap: usize = 8 << 20;
+                            d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                        }
+                        const n = @min(d.staging.len, @as(usize, r.shp.vocab_per) * 2 * l_rows);
+                        try d.sync();
+                        try d.copy(d.staging.ptr, a.shard_logits, n);
+                        try d.sync();
+                        std.debug.print("TP2 head shard rk={d} first={d:.3} digest={x:0>16}\n", .{ rk, @as(f32, @bitCast(@as(u32, std.mem.readInt(u16, d.staging[0..2], .little)) << 16)), std.hash.XxHash64.hash(0, d.staging[0..n]) });
+                    }
+                }
                 const vp = r.shp.vocab_per;
                 for (0..l_rows) |row_i| {
                     for (0..r.tp) |src_rk| {

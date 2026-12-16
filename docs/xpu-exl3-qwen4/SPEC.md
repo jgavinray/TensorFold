@@ -48,6 +48,12 @@ From `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB`:
   `exl3_checkpoint.zig` sidecarMetadata admits K4/K8 only.
 - Vision tower ships at source precision (0.83 GiB) — skip, as the Oct loader did.
 
+## Session 9 status (state race FIXED; TP=2 in progress)
+- The cross-cycle divergence is SOLVED: stale pm/pl sparse-attention partials read before fully written; reset now zeroes pm+pl by default (XPU_ZERO_QSAP=1). The twice-receipt is byte-identical across cycles and processes; every sliced sweep trial (2048..256) equal=true across runs.
+- New permanent tooling: stateDigest (82 per-rank buffer checksums, XPU_STATE_DIFF=1), the XPU_ZERO_* bisect gates, fn_qsa_select/fn_qsa_topk512 identity-write fix, XPU_TP2_PROBE head-shard digests.
+- TP=2 512K: loader flexible slicing landed (suh full-width sliced per rank; svh rank-local or full), the head slot now builds on every rank. Remaining: TP=2 produces NaN activations from layer 0 (both ranks) - the GDN fused-slot or expert-slot geometry at rank 1 is the suspect; the probe tooling is in place for the next pass.
+- The 256-row unsliced prefill still returns -inf logits (prefill-wide chain issue, known); the sliced path is the validated route.
+
 ## Status (2026-12-15, first working session)
 
 | Phase | State | Evidence |

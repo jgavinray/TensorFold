@@ -350,31 +350,34 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         return error.UnexpectedTensor;
     }
     const halves: u16 = @intCast(words / 8);
-    const suh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.suh", .{prefix}));
-    if (suh.dtype != .f16 or suh.shape[0] != k) {
-        std.debug.print("EXL3 part {s}: suh shape0={d} want k={d}\n", .{ prefix, suh.shape[0], k });
+    var suh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.suh", .{prefix}));
+    if (suh.dtype != .f16 or (suh.shape[0] != k and suh.shape[0] != k * tp)) {
+        std.debug.print("EXL3 part {s}: suh shape0={d} want k={d} (or k*tp={d})\n", .{ prefix, suh.shape[0], k, k * tp });
         return error.UnexpectedTensor;
+    }
+    if (tp > 1 and suh.shape[0] == k * tp) {
+        // The pack keeps the FULL input width; this rank slices its input rows.
+        const suh_owned = try gpa.dupe(u8, suh.bytes[rk * k * 2 ..][0 .. k * 2]);
+        defer gpa.free(suh_owned);
+        suh.bytes = suh_owned;
+        suh.shape[0] = k;
     }
     var svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix}));
     if (svh.dtype != .f16) return error.UnexpectedTensor;
-    if (tp > 1) {
+    if (tp > 1 and svh.shape[0] == n * tp) {
         // A TP=1 packing: slice this rank's OUTPUT rows. svh is [full_n] f16 and
         // tr is [full_n][words] i16; take rows [rk*n, (rk+1)*n) of each.
         const full_n = n * tp;
-        if (svh.shape[0] != full_n) {
-            std.debug.print("EXL3 part {s}: svh shape0={d} want full n={d}\n", .{ prefix, svh.shape[0], full_n });
-            return error.UnexpectedTensor;
-        }
         const tw = tr.shape[tr.rank - 1];
         const row_bytes = tw * 2;
-        const tr_slice = tr.bytes[rk * n * row_bytes ..][0 .. n * row_bytes];
-        const svh_slice = svh.bytes[rk * n * 2 ..][0 .. n * 2];
-        const tr_owned = try gpa.dupe(u8, tr_slice);
-        defer gpa.free(tr_owned);
-        const svh_owned = try gpa.dupe(u8, svh_slice);
+        if (tr.shape[0] == full_n) {
+            const tr_owned = try gpa.dupe(u8, tr.bytes[rk * n * row_bytes ..][0 .. n * row_bytes]);
+            defer gpa.free(tr_owned);
+            tr.bytes = tr_owned;
+        }
+        const svh_owned = try gpa.dupe(u8, svh.bytes[rk * n * 2 ..][0 .. n * 2]);
         defer gpa.free(svh_owned);
         // Retarget the held handles to the slices; the store's originals stay held.
-        tr.bytes = tr_owned;
         svh.bytes = svh_owned;
         svh.shape[0] = n;
     } else if (svh.shape[0] != n) {
@@ -919,10 +922,11 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
             out[rk].head = .{ .k = model.hidden, .n = shp.vocab_per };
         }
         out[rk].mtp = null;
-        if (model.format == .exl3 and rk == 0) {
+        if (model.format == .exl3) {
             var ebuf: [320]u8 = undefined;
             // lm_head ships as a trellis group at head_bits (12 halves for 6-bit heads)
-            // the pack names the head at the top level, not under model.language_model
+            // the pack names the head at the top level, not under model.language_model.
+            // Every rank gets its own head part (its vocab rows).
             const head_prefix = try std.fmt.bufPrint(&ebuf, "lm_head", .{});
             const head_part = uploadExl3Part(gpa, d, &store, head_prefix, shp.vocab_per, model.hidden, 0, rk, shp.tp) catch |err| switch (err) {
                 error.MissingTensor => null, // some packs keep the head at source precision
