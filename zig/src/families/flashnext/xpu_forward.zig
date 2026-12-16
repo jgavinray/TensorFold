@@ -82,14 +82,20 @@ pub const Runner = struct {
         // whose per-token KV/GDN state fits the device's total memory budget for
         // sequences. Weights load later and fail loudly if the card is over-full.
         if (model.format == .exl3 and max_len > 262144) {
+            // Mirror seqBytesPerRank: the GDN conv + recurrent state are FIXED per
+            // layer (allocated once); only the attention KV, the indexer KV and the
+            // PLE token cache scale with the context length.
             const conv_b = (ld.gdn_taps - 1) * shp.gdn_conv * 2;
             const st_b = shp.nv * 128 * 128 * 4;
-            const kv_b = shp.nkv * ld.head_dim * 2;
-            const ik_b = ld.index_dim * 2;
-            const pl_b = ((max_len + ld.index_ratio - 1) / ld.index_ratio) * ld.index_dim * 2;
-            const per_token = shp.model.linear() * (conv_b + 2 * st_b) + shp.model.attention() * (2 * kv_b + ik_b) + pl_b;
-            const budget: usize = 24 << 30; // the v2-24GB pack's card class
-            if (per_token * max_len > budget / 2) return error.Qwen4Exl3ContextTooLarge;
+            const fixed = shp.model.linear() * (conv_b + 2 * st_b);
+            const kv_ik = shp.model.attention() * (2 * max_len * shp.nkv * ld.head_dim * 2 + max_len * ld.index_dim * 2);
+            const pl = ((max_len + ld.index_ratio - 1) / ld.index_ratio) * ld.index_dim * 2;
+            // Per-rank admission: the weights and the sequence state split across
+            // the ranks (shp is the per-rank TpShape, so kv_ik is already per-rank).
+            const per_rank: usize = 24 << 30; // the v2-24GB pack's card class
+            const weights_per_rank: usize = (24 << 30) / tp; // half the card at tp=2
+            const free_per_rank = per_rank - weights_per_rank - (1 << 30); // headroom
+            if (fixed / tp + kv_ik + pl > free_per_rank) return error.Qwen4Exl3ContextTooLarge;
         }
         if (model.qwen4() and max_len > 65536 and model.format != .exl3) return error.Qwen4Fp8ContextTooLarge;
         const want_drafts = want_mtp and !model.qwen4();
