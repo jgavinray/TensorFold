@@ -278,6 +278,15 @@ pub const Dev = struct {
             .bf16_to_f32 = try d.loadK(m, "fn_bf16_to_f32", 256),
         };
         if (want_ctrl_fast) d.kf_ctrl = try ctrl_fast.loadKernels(&d);
+        if (model.format == .exl3) {
+            const em = try d.g.module(&kbin.flashnext_exl3);
+            d.exl3_kernels = .{
+                .xform = try d.loadK(em, "exl3_xform_h", 16),
+                .decode = try d.loadK(em, "exl3_decode2_h", 16),
+                .yscale = try d.loadK(em, "exl3_yscale_h", 16),
+                .dequant = try d.loadK(em, "exl3_dequant128_c", 256),
+            };
+        }
         if (model.format == .tfq) {
             if (!@hasDecl(kbin, "tfq6") or kbin.tfq6.len == 0) return error.Qwen4TfqPrototypeDisabled;
             const tm = try d.g.module(&kbin.tfq6);
