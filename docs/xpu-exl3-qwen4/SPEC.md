@@ -176,6 +176,8 @@ units). Nothing opens the serve path until Phase 3 passes its receipts.
 - Teacher-forced 32-step receipt recorded (docs/xpu-exl3-qwen4/tf-64-exl3-b70.txt) for A/B vs a reference engine; whole-number logit spacing flagged for that review.
 - P4: the 262K cap is now a VRAM gate (static per-token state math). 512K correctly REFUSES on this card class (KV arithmetic exceeds 2x24GB with 19GiB weights) - the spec's "gate it, don't promise it" held. 128K/262K verified healthy.
 - P5 bench vs FP8 is blocked on artifact: no FP8 35B checkpoint exists on this host.
+- Sweep found a real chunking bug: chunk=2048 decodes equal across trials, chunk=1024 diverges (ChunkSweepTokenMismatch). The exl3-path suspect list: per-part staging reuse across chunk boundaries, or the GDN chunked-front interaction. This is the next session's opening task, before any concurrency claim.
+- Blocked on artifact: the DFlash2 drafter checkpoint (no dflash2 draft for the 35B on this host) and an FP8 35B reference checkpoint (P5's side-by-side). The ngram sidecar gather (128 shards x 1.25M trellis rows, head_offsets/head_vocab_sizes mapping) is scoped as its own sub-project.
 
 ## Out of scope
 
