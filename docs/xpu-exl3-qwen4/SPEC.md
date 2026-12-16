@@ -48,6 +48,22 @@ From `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB`:
   `exl3_checkpoint.zig` sidecarMetadata admits K4/K8 only.
 - Vision tower ships at source precision (0.83 GiB) — skip, as the Oct loader did.
 
+## Status (2026-12-15, first working session)
+
+| Phase | State | Evidence |
+| --- | --- | --- |
+| 0 — Oracle | **DONE, PASS on-device** | `tf-xpu-exl3-oracle`: fn_exl3.cl decode GEMV vs fp64 host oracle on the real layers.0 expert-gate tile of the v2-24GB pack — 512/512 values, worst relative error 0.000000, on the B70 through Level Zero |
+| 1 — Admission | **DONE** | `.exl3` format in `xpu_shape`, checkpoint admission over real safetensors headers (30,720 trellis groups), n-gram sidecar v1 header contract, `--check-checkpoint` receipt printed |
+| 2 — Decode | kernels ported + compiling both shapes; forward modules remapped AST-clean; runner admits the format | dense-projection dispatch into batch_forward is the remaining mile |
+| 3 — Experts+MTP | not started | |
+| 4 — Serve 512K | gate opened at 262K; cap lift pending | |
+| 5 — Bench+PR | not started | |
+
+Environment note: the host Level Zero loader/driver pairing rejects every driver
+through `zeInit` (0x78000002) while the identical stack works inside the
+`tf-xpu-exl3` container on the same card; all device work therefore runs in that
+container. Host loader setup is tracked as environment debt, not kernel debt.
+
 ## Phases
 
 Each phase ends in a green check before the next starts (sequence-verifiable
