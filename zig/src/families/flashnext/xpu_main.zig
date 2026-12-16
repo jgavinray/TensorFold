@@ -130,6 +130,17 @@ fn checkCheckpoint(io: std.Io, dir: []const u8) !void {
             });
         }
     }
+    if (r.model.format == .exl3) {
+        std.debug.print("EXL3 pass: {d} trellis groups admitted (mul1, mixed widths), head {d} halves, MTP {d} halves; n-gram sidecar header validated\n", .{
+            r.exl3_groups, r.exl3_head_halves, r.exl3_mtp_halves,
+        });
+        for ([_]usize{ 1, 2 }) |tp| {
+            const plan = try eng.ld.TpShape.forModel(r.model, tp);
+            std.debug.print("TP={d}: {d} local experts, {d} query heads, {d} KV heads\n", .{
+                tp, plan.local_e, plan.nq, plan.nkv,
+            });
+        }
+    }
     std.debug.print("PLE pass: {d} shard slices, {d} mapped bytes, {d} rows of {d} BF16 values, hash {x:0>16} (whole == each of {d} chunkings)\n", .{
         r.ple_shards, r.ple_bytes, r.rows, r.width, r.digest, r.splits,
     });

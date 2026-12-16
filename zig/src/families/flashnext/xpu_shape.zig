@@ -3,7 +3,7 @@ const std = @import("std");
 
 const Pack = @import("xpu_tfqpacks.zig").Pack;
 
-pub const Format = enum { mlx_q4, fp8, tfq };
+pub const Format = enum { mlx_q4, fp8, tfq, exl3 };
 
 pub const Shape = struct {
     layers: usize,
@@ -26,6 +26,7 @@ pub const Shape = struct {
             .mlx_q4 => if (s.layers == 40) "Qwen4-35B-A3B MLX-Q4-G32" else "Qwen3.8 Flash Next",
             .fp8 => "Qwen4-35B-A3B FP8 W8A16",
             .tfq => s.pack.name(),
+            .exl3 => "Qwen4-35B-A3B EXL3",
         };
     }
 
@@ -45,6 +46,7 @@ pub const Shape = struct {
 pub const flash_next: Shape = .{ .layers = 48, .hidden = 2560, .low = 320, .experts = 512, .topk = 10, .expert_width = 640, .q_heads = 24, .v_heads = 48 };
 pub const qwen4_fp8: Shape = .{ .layers = 40, .hidden = 2048, .low = 256, .experts = 256, .topk = 8, .expert_width = 512, .q_heads = 16, .v_heads = 32, .format = .fp8 };
 pub const qwen4_q4g32: Shape = .{ .layers = 40, .hidden = 2048, .low = 256, .experts = 256, .topk = 8, .expert_width = 512, .q_heads = 16, .v_heads = 32, .format = .mlx_q4 };
+pub const qwen4_exl3: Shape = .{ .layers = 40, .hidden = 2048, .low = 256, .experts = 256, .topk = 8, .expert_width = 512, .q_heads = 16, .v_heads = 32, .format = .exl3 };
 
 fn fp8Block(q: std.json.ObjectMap) bool {
     const block = q.get("weight_block_size") orelse return false;
@@ -59,6 +61,11 @@ fn q4Group32(q: std.json.ObjectMap) bool {
     if (!isInteger(bits, 4) or !isInteger(group, 32)) return false;
     if (q.get("mode")) |mode| return mode == .string and std.mem.eql(u8, mode.string, "affine");
     return true;
+}
+
+fn exl3Mul1(q: std.json.ObjectMap) bool {
+    const cb = q.get("codebook") orelse return true;
+    return cb == .string and std.mem.eql(u8, cb.string, "mul1");
 }
 
 fn isInteger(value: std.json.Value, expected: usize) bool {
@@ -143,7 +150,7 @@ pub fn parseWithSidecar(gpa: std.mem.Allocator, bytes: []const u8, pack: ?Pack) 
         const quant = root.get("quantization_config") orelse root.get("quantization") orelse return error.UnsupportedQwen4XpuFormat;
         if (quant != .object) return error.UnsupportedQwen4XpuFormat;
         const method = quant.object.get("quant_method");
-        break :blk if (method) |m| (if (m != .string) return error.UnsupportedQwen4XpuFormat else if (std.mem.eql(u8, m.string, "fp8") and fp8Block(quant.object)) qwen4_fp8 else if (std.mem.eql(u8, m.string, "affine") and q4Group32(quant.object)) qwen4_q4g32 else return error.UnsupportedQwen4XpuFormat) else if (q4Group32(quant.object)) qwen4_q4g32 else return error.UnsupportedQwen4XpuFormat;
+        break :blk if (method) |m| (if (m != .string) return error.UnsupportedQwen4XpuFormat else if (std.mem.eql(u8, m.string, "fp8") and fp8Block(quant.object)) qwen4_fp8 else if (std.mem.eql(u8, m.string, "affine") and q4Group32(quant.object)) qwen4_q4g32 else if (std.mem.eql(u8, m.string, "exl3") and exl3Mul1(quant.object)) qwen4_exl3 else return error.UnsupportedQwen4XpuFormat) else if (q4Group32(quant.object)) qwen4_q4g32 else return error.UnsupportedQwen4XpuFormat;
     };
 
     const config = root.get("text_config") orelse return error.UnsupportedXpuFlashNextShape;

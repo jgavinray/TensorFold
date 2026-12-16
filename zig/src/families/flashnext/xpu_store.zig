@@ -216,6 +216,9 @@ pub const Dev = struct {
             .mlx_q4 => if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext,
             .fp8 => &kbin.flashnext_fp8,
             .tfq => if (@hasDecl(kbin, "flashnext_ultra")) &kbin.flashnext_ultra else return error.Qwen4TfqPrototypeDisabled,
+            // EXL3 rides the 35B MLX-Q4 image's non-quantized glue (norms, GDN, attention,
+            // logits); its projections launch from the exl3 image selected in xpu_load.
+            .exl3 => if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext,
         };
         const m = try d.g.module(image);
         d.base_mod = m;
