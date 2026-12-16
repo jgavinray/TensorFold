@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- XPU EXL3: Qwen4-35B-A3B EXL3 checkpoints admit on the Intel GPU engine (mixed mul1 widths, trellis head, n-gram sidecar v1 headers), the Oct decode GEMV kernels serve the 35B shape as `fn_exl3.cl`, and the on-device oracle matches the fp64 reference on a real 4.0 bpw tile with worst relative error 0.000000.
+
 - Fixed server listener and speech-stream aborts on reset/pre-closed client connections.
 
 - Removed `trust_remote_code=True` from EXL3 quantizer tokenizer loading.
