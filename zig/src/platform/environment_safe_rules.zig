@@ -71,6 +71,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_PREFILL_SLICE", .scope = .xpu, .kind = .positive, .min = 1, .max = 2048, .forms = "1 to 2048 (caps the prefill pass width in rows; 0 uses the full chunk; default 0)" },
     .{ .name = "XPU_SWEEP_FIXED", .scope = .xpu, .kind = .positive, .min = 0, .max = 2048, .forms = "0 or 256 to 2048 (1 forces every sweep trial to this chunk; 0 sweeps; default 0)" },
     .{ .name = "XPU_TEACHER_SELF", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 decodes with the model's own argmax after the teacher-forced prefill; default 0)" },
+    .{ .name = "XPU_TEACHER_TOKEN", .scope = .xpu, .kind = .positive, .min = 0, .max = 248319, .forms = "0 to 248319 (1..=vocab-1 feeds this fixed token at every decode step; 0 disables; default 0)" },
     .{ .name = "XPU_MTP_DEPTH", .scope = .xpu, .kind = .u32, .min = 1, .max = 15, .forms = "a whole draft depth from 1 to 15 (default 6)" },
     .{ .name = "XPU_MTP_CONF", .scope = .xpu, .kind = .signed_real, .forms = "a finite cumulative log-probability cut (default -0.4)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },

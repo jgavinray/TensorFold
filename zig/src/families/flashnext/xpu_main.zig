@@ -96,6 +96,26 @@ pub fn main(init: std.process.Init) !void {
         if (steps == 0 or steps >= file_ids.items.len or file_ids.items.len > ctx) return error.InvalidTeacherForcedFixture;
         const twice = @import("sys").environment.read(bool, "XPU_TEACHER_TWICE", false) catch false;
         const self_feed = @import("sys").environment.read(bool, "XPU_TEACHER_SELF", false) catch false;
+        const fixed_tok = @import("sys").environment.read(u32, "XPU_TEACHER_TOKEN", 0) catch 0;
+        if (fixed_tok > 0) {
+            // Decode steps all feed ONE fixed token: isolates token-content noise.
+            try e.reset();
+            try prefillPlain(e, file_ids.items[0..steps]);
+            var prev: u32 = fixed_tok;
+            for (0..steps) |j| {
+                var top: [64]f32 = undefined;
+                var ids2: [64]u32 = undefined;
+                try e.candidates(2, &top, &ids2);
+                const lg = try gpa.alloc(f32, e.vocab());
+                defer gpa.free(lg);
+                try e.fetchLogits(lg);
+                const digest = std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(lg));
+                std.debug.print("fixed step={d} tok={d} top={d} logit={d:.3} logits={x:0>16}\n", .{ j, prev, ids2[0], top[0], digest });
+                try e.stepRow(prev);
+                prev = fixed_tok;
+            }
+            return;
+        }
         if (self_feed) {
             // Teacher-forced prefill, then decode fed by the model's own argmax
             // (the sweep's exact decode pattern, in the receipt's harness).
