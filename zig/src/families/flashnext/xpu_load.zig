@@ -377,25 +377,60 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         }
         var tr_local = tr;
         if (tr.rank >= 3 and tr.shape[1] == full_n / 16) {
-            // [k/16][n/16][words]: compact this rank's n-tile range (local copy -
-            // the store's cached record must stay pristine for the next layer)
+            // [k/16][n/16][words]: compact this rank's n-tile range. The gather
+            // runs DEVICE-side (upload the full tensor, then per-k-tile D2D
+            // copies) - a 190MB host-side gather segfaulted in the DMA path.
             const k_tiles = tr.shape[0];
             const tiles = n / 16;
             const tile_lo = rk * tiles;
-            const tr_rows = try gpa.alloc(u8, k_tiles * tiles * row_bytes);
-            defer gpa.free(tr_rows);
+            const full_dev = try d.upload(tr.bytes);
+            const slice_dev = try d.allocBuf(k_tiles * tiles * row_bytes);
             const src_stride = tr.shape[1] * row_bytes;
             for (0..k_tiles) |kt| {
-                const src = tr.bytes[kt * src_stride + tile_lo * row_bytes ..][0 .. tiles * row_bytes];
-                @memcpy(tr_rows[kt * tiles * row_bytes ..][0 .. tiles * row_bytes], src);
+                const src: *anyopaque = @ptrFromInt(@intFromPtr(full_dev) + kt * src_stride + tile_lo * row_bytes);
+                const dst: *anyopaque = @ptrFromInt(@intFromPtr(slice_dev) + kt * tiles * row_bytes);
+                try d.copy(dst, src, tiles * row_bytes);
             }
-            tr_local.bytes = tr_rows;
+            try d.sync();
+            d.freeBuf(full_dev, tr.bytes.len);
+            tr_local.bytes = @as([*]u8, @ptrCast(slice_dev))[0 .. k_tiles * tiles * row_bytes];
             tr_local.shape[1] = tiles;
             tr = tr_local;
+            // The device slice is already resident: skip the host upload below.
+            _ = try store.hold(try std.fmt.bufPrint(&buf, "{s}.mul1", .{prefix}));
+            const zeros_k = try gpa.alloc(u8, 16 * k * 2);
+            defer gpa.free(zeros_k);
+            @memset(zeros_k, 0);
+            const zeros_n = try gpa.alloc(u8, 16 * n * 4);
+            defer gpa.free(zeros_n);
+            @memset(zeros_n, 0);
+            return .{
+                .tr = slice_dev,
+                .suh = try d.upload(suh.bytes),
+                .svh = try d.upload(svh.bytes),
+                .xt = try d.upload(zeros_k),
+                .yf = try d.upload(zeros_n),
+                .n = n,
+                .k = k,
+                .n0 = n0,
+                .halves = halves,
+            };
         } else if (tr.shape[0] == full_n) {
             const tr_owned = try gpa.dupe(u8, tr.bytes[rk * n * row_bytes ..][0 .. n * row_bytes]);
             defer gpa.free(tr_owned);
             tr.bytes = tr_owned;
+        } else if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16 and tp > 1) {
+            // [full k/16 tiles][rank-local n/16 tiles][words]: this rank's K-TILE
+            // range (the input dim is full in the pack, rank-sliced in the part).
+            const k_tiles = tr.shape[0] / tp;
+            const kt_lo = rk * k_tiles;
+            const kt_bytes = k_tiles * tr.shape[1] * row_bytes;
+            const tr_rows = try gpa.alloc(u8, kt_bytes);
+            defer gpa.free(tr_rows);
+            @memcpy(tr_rows, tr.bytes[kt_lo * tr.shape[1] * row_bytes ..][0 .. kt_bytes]);
+            tr_local.bytes = tr_rows;
+            tr_local.shape[0] = k_tiles;
+            tr = tr_local;
         }
         const svh_owned = try gpa.dupe(u8, svh.bytes[rk * n * 2 ..][0 .. n * 2]);
         defer gpa.free(svh_owned);
