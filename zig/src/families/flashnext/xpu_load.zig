@@ -405,7 +405,11 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
 }
 
 /// One fused EXL3 slot from a list of (name, n, k) parts; parts stack on N.
-fn uploadExl3Slot(gpa: std.mem.Allocator, d: *Dev, store: *Store, root_exl3: []const u8, rk: usize, tp: usize, parts: []const struct { name: []const u8, n: usize, k: usize }) !weights.Exl3Slot {
+/// `full_base`/`full_len` describe the part's rows in the PACK's full-width
+/// tensor when the pack stores it unsplit: this rank takes
+/// [full_base + rk*full_len/tp, full_base + (rk+1)*full_len/tp). When null the
+/// part's rows are the pack's own rank-local rows (n at TP=1 packing).
+fn uploadExl3Slot(gpa: std.mem.Allocator, d: *Dev, store: *Store, root_exl3: []const u8, rk: usize, tp: usize, parts: []const struct { name: []const u8, n: usize, k: usize, full_base: ?usize = null, full_len: ?usize = null }) !weights.Exl3Slot {
     var out: std.ArrayList(weights.Exl3Part) = .empty;
     errdefer out.deinit(gpa);
     var buf: [320]u8 = undefined;
@@ -413,13 +417,86 @@ fn uploadExl3Slot(gpa: std.mem.Allocator, d: *Dev, store: *Store, root_exl3: []c
     var nt: usize = 0;
     for (parts) |p| {
         const prefix = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ root_exl3, p.name });
-        const part = try uploadExl3Part(gpa, d, store, prefix, p.n, p.k, n0, rk, tp);
+        const part = if (p.full_base != null and tp > 1) blk: {
+            const fb = p.full_base.?;
+            break :blk try uploadExl3PartFull(gpa, d, store, prefix, p.n, p.k, n0, rk, tp, fb, p.full_len orelse p.n * tp);
+        } else try uploadExl3Part(gpa, d, store, prefix, p.n, p.k, n0, rk, tp);
         try out.append(gpa, part);
         n0 += p.n;
         nt += p.n;
     }
     nt = std.mem.alignForward(usize, nt, 128);
     return .{ .parts = try out.toOwnedSlice(gpa), .nt = nt };
+}
+
+/// uploadExl3Part for a pack-stored FULL-width tensor: this rank's rows are
+/// [full_base + rk*(full_len/tp), full_base + (rk+1)*(full_len/tp)).
+fn uploadExl3PartFull(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, n0: usize, rk: usize, tp: usize, full_base: usize, full_len: usize) !weights.Exl3Part {
+    var buf: [320]u8 = undefined;
+    var tr = try store.hold(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}));
+    if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
+    const words = tr.shape[tr.rank - 1];
+    if (words < 16 or words > 128 or words % 8 != 0) return error.UnexpectedTensor;
+    const halves: u16 = @intCast(words / 8);
+    var suh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.suh", .{prefix}));
+    if (suh.dtype != .f16 or (suh.shape[0] != k and suh.shape[0] != k * tp)) return error.UnexpectedTensor;
+    var svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix}));
+    if (svh.dtype != .f16) return error.UnexpectedTensor;
+    const per = full_len / tp;
+    const row_lo = full_base + rk * per;
+    // trellis: [k/16 tiles][n/16 tiles][words] — slice the N-TILE axis (shape[1])
+    const tiles = per / 16;
+    const tile_lo = row_lo / 16;
+    const k_tiles = tr.shape[0];
+    const row_bytes = tr.shape[2] * 2;
+    const src_row_stride = tr.shape[1] * row_bytes;
+    if (tr.shape[1] >= tile_lo + tiles) {
+        const tr_rows = try gpa.alloc(u8, k_tiles * tiles * row_bytes);
+        defer gpa.free(tr_rows);
+        for (0..k_tiles) |kt| {
+            const src = tr.bytes[kt * src_row_stride + tile_lo * row_bytes ..][0 .. tiles * row_bytes];
+            @memcpy(tr_rows[kt * tiles * row_bytes ..][0 .. tiles * row_bytes], src);
+        }
+        tr.bytes = tr_rows;
+        tr.shape[1] = tiles;
+    }
+    // svh: the pack tensor covers [0, svh.shape[0]); slice absolute rows
+    if (svh.shape[0] >= row_lo + per) {
+        const svh_rows = try gpa.dupe(u8, svh.bytes[row_lo * 2 ..][0 .. per * 2]);
+        defer gpa.free(svh_rows);
+        svh.bytes = svh_rows;
+        svh.shape[0] = per;
+    } else if (svh.shape[0] == n) {
+        // already rank-local
+    } else {
+        std.debug.print("EXL3 full part {s}: svh shape0={d} covers {d}+{d}?\n", .{ prefix, svh.shape[0], row_lo, per });
+        return error.UnexpectedTensor;
+    }
+    // suh: full input width sliced per rank
+    if (suh.shape[0] == k * tp) {
+        const suh_rows = try gpa.dupe(u8, suh.bytes[rk * k * 2 ..][0 .. k * 2]);
+        defer gpa.free(suh_rows);
+        suh.bytes = suh_rows;
+        suh.shape[0] = k;
+    }
+    _ = try store.hold(try std.fmt.bufPrint(&buf, "{s}.mul1", .{prefix}));
+    const zeros_k = try gpa.alloc(u8, 16 * k * 2);
+    defer gpa.free(zeros_k);
+    @memset(zeros_k, 0);
+    const zeros_n = try gpa.alloc(u8, 16 * n * 4);
+    defer gpa.free(zeros_n);
+    @memset(zeros_n, 0);
+    return .{
+        .tr = try d.upload(tr.bytes),
+        .suh = try d.upload(suh.bytes),
+        .svh = try d.upload(svh.bytes),
+        .xt = try d.upload(zeros_k),
+        .yf = try d.upload(zeros_n),
+        .n = n,
+        .k = k,
+        .n0 = n0,
+        .halves = halves,
+    };
 }
 
 fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store: *Store, root: []const u8, linear: bool, with_ple: bool, shp: TpShape, rk: usize) !LayerW {
@@ -488,29 +565,47 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         // fused attention input (qkv + z) as one slot; out projection; HC down/upmix;
         // shared expert gate/up; routed down. Part n/k from the shape, same as fp8's.
         if (linear) {
-            // The pack fuses q and k with v in in_proj_qkv (2*qk + v rows) and keeps z separate.
+            // The pack fuses q and k with v in in_proj_qkv (2*qk + v rows) and keeps z
+            // separate. The pack stores FULL widths: q|k rows [0, 2*full_nk*128),
+            // v rows [2*full_nk*128, 2*full_nk*128 + full_nv*128). This rank's q and k
+            // are contiguous halves of the q|k span; v is a separate full-width span.
+            const full_nk = d.model.v_heads / 2; // linear_num_key_heads = value_heads/2
+            const full_nv = d.model.v_heads;
+            // The pack's qkv row order is q[0,qk) | k[qk,2qk) | v[2qk,2qk+v). The
+            // engine's rank split is contiguous WITHIN each component, so the fused
+            // qkv part is uploaded as three sub-parts with their own full bases.
             lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
-                .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp) + full_v_attn(shp), .k = d.model.hidden },
-                .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden },
+                .{ .name = "linear_attn.in_proj_qkv", .n = full_qk_attn(shp), .k = d.model.hidden, .full_base = 0, .full_len = full_nk * 128 },
+                .{ .name = "linear_attn.in_proj_qkv", .n = full_qk_attn(shp), .k = d.model.hidden, .full_base = full_nk * 128, .full_len = full_nk * 128 },
+                .{ .name = "linear_attn.in_proj_qkv", .n = full_v_attn(shp), .k = d.model.hidden, .full_base = 2 * full_nk * 128, .full_len = full_nv * 128 },
+                .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden, .full_base = 0, .full_len = full_nv * 128 },
             });
-            // The pack keeps the GDN gate/decay projections at source precision:
+            // The pack keeps the GDN gate/decay projections at source precision;
+            // each rank takes its v-head rows (the mlx path's ba_spans).
             var abuf: [256]u8 = undefined;
-            lw.proj_a = try uploadFull(gpa, pool, d, store, try std.fmt.bufPrint(&abuf, "{s}.linear_attn.in_proj_a", .{eroot}), d.model.v_heads, d.model.hidden);
-            lw.proj_b = try uploadFull(gpa, pool, d, store, try std.fmt.bufPrint(&abuf, "{s}.linear_attn.in_proj_b", .{eroot}), d.model.v_heads, d.model.hidden);
+            lw.proj_a = try uploadRowSlice(gpa, pool, d, store, try std.fmt.bufPrint(&abuf, "{s}.linear_attn.in_proj_a", .{eroot}), d.model.v_heads, d.model.hidden, attention_rank * shp.nv, shp.nv);
+            lw.proj_b = try uploadRowSlice(gpa, pool, d, store, try std.fmt.bufPrint(&abuf, "{s}.linear_attn.in_proj_b", .{eroot}), d.model.v_heads, d.model.hidden, attention_rank * shp.nv, shp.nv);
             lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
                 .{ .name = "linear_attn.out_proj", .n = d.model.hidden, .k = full_v_attn(shp) },
             });
         } else {
             // Full-attention layers: q/k/v + the indexer's qk projection fused as the
             // input slot; o_proj as the output slot. Widths are the pack's own svh.
+            // Full-attention pack widths are full-width per component; the engine
+            // slices q and v by attention_tp but keeps k at full heads... no: the
+            // pack stores q[heads*512] | k[512] | v[512] | indexer[640] rows, each
+            // full-width. This rank takes its contiguous share of q; k/v/indexer
+            // stay full (attention reduces only q and v heads).
+            // Each self-attn component is its own pack tensor at full width; the
+            // original path slices [rk*n, (rk+1)*n) per rank.
             lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
-                .{ .name = "self_attn.q_proj", .n = d.model.q_heads * 512, .k = d.model.hidden },
-                .{ .name = "self_attn.k_proj", .n = 512, .k = d.model.hidden },
-                .{ .name = "self_attn.v_proj", .n = 512, .k = d.model.hidden },
+                .{ .name = "self_attn.q_proj", .n = shp.nq * 512, .k = d.model.hidden },
+                .{ .name = "self_attn.k_proj", .n = shp.nkv * 256, .k = d.model.hidden },
+                .{ .name = "self_attn.v_proj", .n = shp.nkv * 256, .k = d.model.hidden },
                 .{ .name = "self_attn.indexer.index_qk_proj", .n = 640, .k = d.model.hidden },
             });
             lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
-                .{ .name = "self_attn.o_proj", .n = d.model.hidden, .k = d.model.q_heads * 256 },
+                .{ .name = "self_attn.o_proj", .n = d.model.hidden, .k = shp.nq * 256 },
             });
         }
         lw.exl3_shared = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
