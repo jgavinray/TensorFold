@@ -303,7 +303,15 @@ fn sweepChunks(e: *Engine, prompt_len: usize, steps: usize) !void {
         std.debug.print("chunk={d} trial={d} prompt={d} prefill_s={d:.3} decode_tps={d:.2} equal={}\n", .{
             chunk, n + 1, prompt_len, first - start, @as(f64, @floatFromInt(steps - 1)) / (end - first), equal,
         });
-        if (!equal) return error.ChunkSweepTokenMismatch;
+        if (!equal) {
+            for (ref, got, 0..) |rv, gv, i| {
+                if (rv != gv) {
+                    std.debug.print("sweep mismatch at step {d}: ref={d} got={d}\n", .{ i, rv, gv });
+                    break;
+                }
+            }
+            return error.ChunkSweepTokenMismatch;
+        }
         n += 1;
     }
     if (n == 0) return error.NoSweepChunks;
