@@ -750,3 +750,33 @@ KERNEL(16) void exl3_moe_down_h(global const ushort *MOE_ACT, global const int *
     MOE_DOWN[(long)pair * N + base] = mine * (float)SVH[svh_off + base];
   }
 }
+
+// Fill the GDN fused-projection tail (the dense in_proj_b/a columns) from two
+// scratch GEMVs. P rows are pitched at PW = C + NV*128 + 2*NV; b lands at
+// C + NV*128 + h, a at C + NV*128 + NV + h.
+KERNEL(64) void exl3_gdn_ba_fill(global const ushort *BSCR, global const ushort *ASCR,
+                                 global ushort *P, int C, int NV, int PW, int rows) {
+  const int r = get_group_id(0);
+  if (r >= rows) return;
+  const int t = get_local_id(0); // 0..63: 0..31 b, 32..63 a
+  const int col = C + NV * 128 + t;
+  const ushort v = t < NV ? BSCR[r * NV + t] : ASCR[r * NV + (t - NV)];
+  P[(long)r * PW + col] = v;
+}
+
+// fp32-output twin of exl3_yscale_h: folds the fp32 slice partials, applies the
+// exit rot and the svh scale, and writes FLOAT y (the combine-tail contract).
+KERNEL(16) void exl3_yscale_f32(global const float *YF, global float *Y, global const half *SVH, int N, int NT, int M) {
+  if (N % 128 != 0 || NT % 128 != 0 || M < 1) return; // workgroup-uniform arg trap
+  const int nb = get_group_id(0), row = get_group_id(1), lane = get_sub_group_local_id();
+  const int n0 = nb * 128;
+  float v[8];
+  __attribute__((opencl_unroll_hint))
+  for (int j = 0; j < 8; j++) v[j] = YF[n0 + lane * 8 + j];
+  rot128_lane(v, lane);
+  __attribute__((opencl_unroll_hint))
+  for (int j = 0; j < 8; j++) {
+    const int n = n0 + lane * 8 + j;
+    Y[(long)row * NT + n] = v[j] * 0.08838834764831845f * (float)SVH[n];
+  }
+}

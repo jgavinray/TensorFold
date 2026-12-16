@@ -249,6 +249,15 @@ pub const Engine = struct {
     pub fn reset(e: *Engine) !void {
         if (e.r.ple_async) |pa| pa.discardPending();
         try e.r.resetSeq(e.r.cur);
+        // The activation scratch outlives the sequence: a stale a.proj/a.mixed from
+        // a previous cycle feeds the next prefill's first layers before they are
+        // fully overwritten (the multi-cycle divergence). Zero the projections the
+        // per-row chain reads before its kernels write them.
+        for (0..e.r.tp) |rk| {
+            const a = &e.r.acts[rk];
+            const d = &e.r.devs[rk];
+            try d.zeroBuf(a.proj, e.r.chunk_cap * @max(e.r.shp.gdn_pw, e.r.shp.attn_pw) * 2);
+        }
         e.m.pos = 0;
     }
 

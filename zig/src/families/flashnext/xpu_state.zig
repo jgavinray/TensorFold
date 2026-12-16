@@ -97,6 +97,8 @@ pub const RankActs = struct {
     branch: *anyopaque, // [chunk_rows, 2560] f32
     mtp_branch: *anyopaque, // [chunk_rows, 2560] bf16
     proj: *anyopaque, // [chunk_rows, max(gdn_pw, attn_pw)] bf16
+    ba_scratch_b: *anyopaque = undefined, // exl3: [chunk_rows, v_heads] bf16 (GDN in_proj_b GEMV)
+    ba_scratch_a: *anyopaque = undefined, // exl3: [chunk_rows, v_heads] bf16 (GDN in_proj_a GEMV)
     // PLE scratch (arena-bound)
     ple_emb: *anyopaque = undefined, // [chunk_rows, 2560] bf16
     ple_keys: *anyopaque = undefined, // [chunk_rows, 10240] bf16
@@ -179,6 +181,7 @@ fn allocZeroPeer(d: *Dev, bytes: usize) !*anyopaque {
 pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max: usize, draft_total: usize, has_mtp: bool, peer_mixed: bool) !RankActs {
     const model = shp.model;
     const max_pw = @max(shp.gdn_pw, shp.attn_pw);
+    const v_heads = shp.model.v_heads;
     const mtp_fc_rows = streams * chunk_cap;
     const lay = arena_mod.Layout.compute(shp, chunk_cap, nb_max, mtp_fc_rows);
     const arena = try d.allocZero(lay.total_bytes);
@@ -195,6 +198,8 @@ pub fn allocRankActs(d: *Dev, shp: TpShape, rk: usize, chunk_cap: usize, nb_max:
         .branch = try d.allocZero(chunk_cap * model.hidden * 4),
         .mtp_branch = try d.allocZero(chunk_cap * model.hidden * 2),
         .proj = try d.allocZero(chunk_cap * max_pw * 2),
+        .ba_scratch_b = try d.allocZero(chunk_cap * v_heads * 2),
+        .ba_scratch_a = try d.allocZero(chunk_cap * v_heads * 2),
         .qsa_shard = try @import("xpu_qsa.zig").allocShard(d, shp, chunk_cap),
         .n_act = try d.allocZero(16),
         .shared_active = blk: {
@@ -371,6 +376,15 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
             try d.zeroBuf(rs.state[li], st_b);
         }
         try d.zeroBuf(rs.ple_tail, ple_tail_n * r.shp.model.wide() * 2);
+        // The attention KV, indexer cache and pooled scratch hold the previous
+        // cycle's decode rows; a fresh cycle must not read them. Windowed to the
+        // rows a decode cycle can touch (the full-cap zero trips the driver).
+        const zc: usize = @min(s.cap, 4096);
+        const kv_bytes: usize = zc * r.shp.nkv * head_dim * (if (r.kv8) @as(usize, 1) else 2) + zc * r.shp.nkv * 4;
+        for (0..r.shp.model.attention()) |ai| {
+            try d.zeroBuf(rs.kc[ai], kv_bytes);
+            try d.zeroBuf(rs.vc[ai], kv_bytes);
+        }
     }
     if (r.df) |df| try df.resetSeq(&r.devs[0], &s.df);
     s.pos = 0;

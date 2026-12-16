@@ -226,6 +226,8 @@ pub const Exl3Kernels = struct {
     dequant: ze.H,
     moe_up: ze.H,
     moe_down: ze.H,
+    gdn_ba_fill: ze.H,
+    yscale_f32: ze.H,
 };
 const ze = @import("ze");
 

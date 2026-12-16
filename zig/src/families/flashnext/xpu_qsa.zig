@@ -52,7 +52,13 @@ fn prepare(r: *Runner, rk: usize, lw: *const LayerW, kc: *anyopaque, vc: *anyopa
     const pos0_i: i32 = @intCast(pos0);
     const r_i: i32 = @intCast(rows);
 
-    try ops.linearBf16(d, lw.proj, a.mixed, a.proj, rows);
+    if (d.model.format == .exl3 and lw.exl3_proj != null) {
+        // The trellis slot's part widths sum to exactly attn_pw: the fused
+        // [q | k | v | indexer] layout the prep kernel consumes.
+        _ = try @import("xpu_forward_exl3.zig").slotInto(d, &lw.exl3_proj.?, a.mixed, a.proj, rows, shp.attn_pw, false);
+    } else {
+        try ops.linearBf16(d, lw.proj, a.mixed, a.proj, rows);
+    }
     try d.launch(d.k.attn_prep, .{ .x = @intCast(rows), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
         a.proj, pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq,
         a.q,    kc,     vc,           a.iq,         ikc,          eps,
@@ -120,7 +126,7 @@ pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kc: *anyopaque, vc: *a
         try select(r, rk, pooled, pos0, row, sub, index);
         try attend(r, rk, kc, vc, pos0, row, sub, index);
     }
-    try ops.outputPartials(r, rk, lw.out, r.acts[rk].agated, out_f32, rows);
+    try ops.outputPartialsSlot(r, rk, lw.out, if (lw.exl3_out) |*sl| sl else null, r.acts[rk].agated, out_f32, rows);
 }
 
 fn compareTile(r: *Runner, rk: usize, pool: *anyopaque, pos: usize, row: usize, sub: usize, received: *anyopaque, host: *anyopaque) !usize {
@@ -174,7 +180,7 @@ pub fn prefill(r: *Runner, layer: usize, pos: usize, rows: usize) !void {
             if (host) |ptr| checked += try compareTile(r, rk, rs.pooled[ai], pos, row, @min(tile, rows - row), dst, ptr);
             try attend(r, rk, rs.kc[ai], rs.vc[ai], pos, row, @min(tile, rows - row), Index.at(dst));
         }
-        try ops.outputPartials(r, rk, r.weights[rk].layers[layer].out, r.acts[rk].agated, r.comm.currentSendBuf(rk), rows);
+        try ops.outputPartialsSlot(r, rk, r.weights[rk].layers[layer].out, if (r.weights[rk].layers[layer].exl3_out) |*sl| sl else null, r.acts[rk].agated, r.comm.currentSendBuf(rk), rows);
     }
     if (audit) std.debug.print("QSA_EXACT layer={d} pos={d} rows={d} ranks={d} indices={d} flags=match order=match\n", .{ layer, pos, rows, r.tp, checked });
 }

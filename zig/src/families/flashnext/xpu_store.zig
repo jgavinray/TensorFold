@@ -317,6 +317,8 @@ pub const Dev = struct {
                 .dequant = try d.loadK(em, "exl3_dequant128_c", 256),
                 .moe_up = try d.loadK(em, "exl3_moe_up_h", 16),
                 .moe_down = try d.loadK(em, "exl3_moe_down_h", 16),
+                .gdn_ba_fill = try d.loadK(em, "exl3_gdn_ba_fill", 64),
+                .yscale_f32 = try d.loadK(em, "exl3_yscale_f32", 16),
             };
         }
         if (model.format == .tfq) {

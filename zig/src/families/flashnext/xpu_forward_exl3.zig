@@ -340,24 +340,39 @@ fn yscratch(d: *dev.Dev, elts: usize) !*anyopaque {
 /// part's column base. rows <= 16; wider rows return false until the prompt dequant
 /// path lands (Phase 2 wide, per the spec).
 pub fn linearSlot(d: *dev.Dev, slot: *const weights.Exl3Slot, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
-    if (rows > 16 or d.exl3_kernels == null) return false;
-    _ = f32_out; // the GEMV chain writes fp16 y; f32 consumers read it back as fp16 rows (the engine's a.logits contract)
+    return slotInto(d, slot, x, y, rows, slot.nt, f32_out);
+}
+
+/// The slot chain with the caller's output row pitch (the fused GDN projection
+/// writes into a gdn_pw-pitched buffer, not the slot's own nt width).
+pub fn slotInto(d: *dev.Dev, slot: *const weights.Exl3Slot, x: *anyopaque, y: *anyopaque, rows: usize, pitch: usize, f32_out: bool) !bool {
+    if (rows == 0 or d.exl3_kernels == null) return false;
     const kerns = d.exl3_kernels.?;
-    const rows_i: i32 = @intCast(rows);
     var n0: usize = 0;
     for (slot.parts) |p| {
         const xt = p.xt orelse return error.Exl3NoPartStaging;
         const yf = p.yf orelse return error.Exl3NoPartStaging;
         const gx_xform: u32 = @intCast(p.k / 128);
-        try d.launch(kerns.xform, .{ .x = gx_xform, .y = @intCast(rows) }, .{ x, p.suh, xt, @as(i32, @intCast(p.k)), rows_i });
-        // The slice pair: decode2_t1_slice_h writes fp32 YF [kslices][NT]; the sum
-        // kernel folds the slices, applies the exit rot and svh into fp16 y.
-        try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), rows_i, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
-        // y is pitched at the fused slot's width; this part writes at its column
-        // base n0. The sum kernel indexes Y[row * NT + n] with n local to the part,
-        // so pass the base pointer advanced by n0 halves and the slot pitch.
-        const y_base: *anyopaque = @ptrFromInt(@intFromPtr(y) + n0 * 2);
-        try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 128), .y = @intCast(rows) }, .{ yf, y_base, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(slot.nt)), rows_i, @as(i32, 1) });
+        // The decode kernel consumes exactly one xform row (X[kt*16+row] spans [0,K))
+        // and writes one YF row, so the chain is launched per row: xform and yscale
+        // are row-parallel but decode is not. The wide (multi-row decode) kernel is
+        // Phase 2's optimization; this loop is the correctness path for rows <= 16.
+        var r_i: usize = 0;
+        while (r_i < rows) : (r_i += 1) {
+            const x_row: *anyopaque = @ptrFromInt(@intFromPtr(x) + r_i * p.k * 2);
+            const one: i32 = 1;
+            try d.launch(kerns.xform, .{ .x = gx_xform, .y = 1 }, .{ x_row, p.suh, xt, @as(i32, @intCast(p.k)), one });
+            try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), one, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
+            if (f32_out) {
+                // The combine tail consumes f32 partials; write this part's columns
+                // as floats at the caller's pitch.
+                const yf32: *anyopaque = @ptrFromInt(@intFromPtr(y) + (r_i * pitch + n0) * 4);
+                try d.launch(kerns.yscale_f32, .{ .x = @intCast(p.n / 128), .y = 1 }, .{ yf, yf32, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(pitch)), one });
+            } else {
+                const y_base: *anyopaque = @ptrFromInt(@intFromPtr(y) + (r_i * pitch + n0) * 2);
+                try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 128), .y = 1 }, .{ yf, y_base, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(pitch)), one, @as(i32, 1) });
+            }
+        }
         n0 += p.n;
     }
     return true;
@@ -403,13 +418,7 @@ pub fn slotFor(d: *dev.Dev, k: usize, n: usize) ?*const weights.Exl3Slot {
 /// The ops-layer entry: resolve the slot by the projection's (k, n) and run it.
 /// False means no exl3 slot covers this geometry (caller falls through to q4fast).
 pub fn dispatchLinear(d: *dev.Dev, q: anytype, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
-    if (rows > 16 or d.exl3 == null) {
-        if (d.exl3 != null and rows > 16 and q.w == null and q.k == 0 and q.n == 0) {
-            std.debug.print("EXL3: empty projection at rows={d} reaches the ops layer\n", .{rows});
-        }
-        return false;
-    }
-
+    if (rows == 0 or d.exl3 == null) return false;
     const slot = slotFor(d, q.k, q.n) orelse return false;
     return linearSlot(d, slot, x, y, rows, f32_out);
 }

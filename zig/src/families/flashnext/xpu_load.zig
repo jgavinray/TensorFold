@@ -73,6 +73,9 @@ pub const EmbedW = struct {
 pub const ColumnProjection = struct {
     first: Projection = .{},
     second: ?Projection = null,
+    /// exl3: the trellis slot carrying this column projection's weights (the
+    /// dense fields stay empty; consumers route through the slot).
+    exl3_slot: ?*const weights.Exl3Slot = null,
 };
 
 pub const LayerW = struct {
@@ -99,6 +102,8 @@ pub const LayerW = struct {
     k_scale: ?*anyopaque = null, // [256] f32
     i_scale: ?*anyopaque = null, // [128] f32
     ik_scale: ?*anyopaque = null, // [128] f32
+    proj_a: Projection = .{}, // exl3: the dense in_proj_a [v_heads, hidden]
+    proj_b: Projection = .{}, // exl3: the dense in_proj_b [v_heads, hidden]
     ple_key: Projection = .{},
     ple_val: Projection = .{},
     ple_nk: ?*anyopaque = null, // [10240] f32
@@ -485,6 +490,10 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
                 .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp) + full_v_attn(shp), .k = d.model.hidden },
                 .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden },
             });
+            // The pack keeps the GDN gate/decay projections at source precision:
+            var abuf: [256]u8 = undefined;
+            lw.proj_a = try uploadFull(gpa, pool, d, store, try std.fmt.bufPrint(&abuf, "{s}.linear_attn.in_proj_a", .{eroot}), d.model.v_heads, d.model.hidden);
+            lw.proj_b = try uploadFull(gpa, pool, d, store, try std.fmt.bufPrint(&abuf, "{s}.linear_attn.in_proj_b", .{eroot}), d.model.v_heads, d.model.hidden);
             lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
                 .{ .name = "linear_attn.out_proj", .n = d.model.hidden, .k = full_v_attn(shp) },
             });

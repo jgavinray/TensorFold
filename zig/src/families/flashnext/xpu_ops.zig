@@ -34,6 +34,14 @@ pub fn checkIds(ids: []const u32) !void {
 }
 
 pub fn linearBf16(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: usize) !void {
+    if (rows == 0) return;
+    if (q.n == 0 and d.exl3 != null) {
+        // An exl3 layer's dense Projection is deliberately empty (the trellis slot
+        // carries the weights); skipping silently here left the projection output
+        // stale — the root of the multi-cycle nondeterminism.
+        std.debug.print("EXL3 missing slot: k={d} n={d} rows={d}\n", .{ q.k, q.n, rows });
+        return error.Exl3ProjectionMissing;
+    }
     if (q.n == 0 or rows == 0) return;
     if (d.exl3 != null) {
         if (try @import("xpu_forward_exl3.zig").dispatchLinear(d, q, x, y, rows, false)) return;
@@ -110,8 +118,21 @@ fn linearPartials(d: *Dev, a: *const RankActs, q: ld.ColumnProjection, x: *anyop
 }
 
 pub fn outputPartials(r: *Runner, rk: usize, q: ld.ColumnProjection, x: *anyopaque, out: *anyopaque, rows: usize) !void {
+    return outputPartialsSlot(r, rk, q, null, x, out, rows);
+}
+
+/// The exl3 variant: `slot` carries this layer's trellis output projection when
+/// the dense ColumnProjection is empty (otherwise the output is silently skipped).
+pub fn outputPartialsSlot(r: *Runner, rk: usize, q: ld.ColumnProjection, slot: ?*const @import("xpu_weights.zig").Exl3Slot, x: *anyopaque, out: *anyopaque, rows: usize) !void {
+    const d = &r.devs[rk];
+    if (slot) |sl| {
+        if (q.first.n == 0 and q.first.w == null) {
+            _ = try @import("xpu_forward_exl3.zig").slotInto(d, sl, x, out, rows, sl.nt, true);
+            return;
+        }
+    }
     const second = if (q.second != null) r.comm.secondSendBuf(rk) else null;
-    try linearPartials(&r.devs[rk], &r.acts[rk], q, x, out, second, rows);
+    try linearPartials(d, &r.acts[rk], q, x, out, second, rows);
 }
 
 pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *anyopaque, inj_in: *anyopaque, has_br: i32, rows: usize) !void {
@@ -161,7 +182,21 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
     const r_i: i32 = @intCast(rows);
 
     const proj_dst = if (inplace) a.proj else rs.saved_proj[li];
-    try linearBf16(d, lw.proj, a.mixed, proj_dst, rows);
+    if (d.model.format == .exl3 and lw.exl3_proj != null) {
+        if (@import("sys").environment.read(bool, "XPU_TRACE_GDN", false) catch false) std.debug.print("GDN slot rows={d}\n", .{rows});
+        // The trellis slot covers [conv | z]; the pack's dense in_proj_b/a fill the
+        // fused tail. The slot chain writes rows pitched at the fused gdn_pw.
+        const slot = &lw.exl3_proj.?;
+        _ = try @import("xpu_forward_exl3.zig").slotInto(d, slot, a.mixed, proj_dst, rows, shp.gdn_pw, false);
+        // b/a GEMVs into scratch, then the tail fill.
+        try linearBf16(d, lw.proj_b, a.mixed, a.ba_scratch_b, rows);
+        try linearBf16(d, lw.proj_a, a.mixed, a.ba_scratch_a, rows);
+        try d.launch(d.exl3_kernels.?.gdn_ba_fill, .{ .x = @intCast(rows) }, .{
+            a.ba_scratch_b, a.ba_scratch_a, proj_dst, @as(i32, @intCast(shp.gdn_conv)), nv_i, @as(i32, @intCast(shp.gdn_pw)), r_i,
+        });
+    } else {
+        try linearBf16(d, lw.proj, a.mixed, proj_dst, rows);
+    }
 
     const st_out = if (inplace) rs.state[li] else rs.tmp_state[li];
     if (rows <= max_verify_rows) {
@@ -194,7 +229,7 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
             });
         }
     }
-    try outputPartials(r, rk, lw.out, a.gout, out_f32, rows);
+    try outputPartialsSlot(r, rk, lw.out, if (lw.exl3_out) |*sl| sl else null, a.gout, out_f32, rows);
 }
 
 pub fn finishMoe(r: *Runner, rows: usize, dst: []const *anyopaque) !void {
@@ -369,7 +404,7 @@ pub fn gdnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, seqs: [
         }
         row0 += m;
     }
-    try outputPartials(r, rk, lw.out, a.gout, out_f32, total);
+    try outputPartialsSlot(r, rk, lw.out, if (lw.exl3_out) |*sl| sl else null, a.gout, out_f32, total);
 }
 
 pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: []*Seq, wins: []const []const u32, total: usize, out_f32: *anyopaque) !void {
@@ -437,7 +472,7 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
         });
         row0 += m;
     }
-    try outputPartials(r, rk, lw.out, a.agated, out_f32, total);
+    try outputPartialsSlot(r, rk, lw.out, if (lw.exl3_out) |*sl| sl else null, a.agated, out_f32, total);
 }
 
 pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
