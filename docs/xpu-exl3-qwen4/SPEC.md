@@ -168,7 +168,14 @@ units). Nothing opens the serve path until Phase 3 passes its receipts.
 - The full checkpoint loads (21.9 GiB resident, 24s warm-cache load), and the grouped routed-expert kernels exist and are wired end to end: moeRank branches for exl3, the shared expert rides a synthetic one-expert compaction, the combine tail stays format-independent.
 - Loader additions: per-layer-kind slots (GDN vs the every-4th full-attention layer), the top-level lm_head trellis slot, per-expert concatenated trellis buffers + 12-int offset tables, fp16 glue conversion at every remaining site, and a zero-fill PLE n-gram gate.
 - Open fault (LOCATED): the device fault (0x70000001) is `fn_router_dpas_1` — the 257-row packed-router kernel at grid 17x1 — found with the new XPU_DEBUG_SYNC=1 per-launch sync-and-report mode. It fires before any exl3 chain kernel runs, and it persists with the head/moe paths skipped, so it is upstream of everything exl3-specific. The flashnext35 image has no mlx_q4 35B checkpoint on this host to A/B against, so the fault may predate the exl3 path entirely (this host has never run a full flashnext35 forward). Next session opens by validating fn_router_dpas_1 standalone (oracle-style harness: known W/X, one launch, sync) and only then the exl3 chain dtype question (chain reads X as fp16, a.mixed is bf16 — a numerics decision, not the fault).
-- MoE launch shapes and the offset-table contract are pinned; the numerics gate (teacher-forced receipt) follows the fault fix.
+### Session 5 status (Dec 15, evening)
+- END TO END: the 35B EXL3 forward runs on one B70 - 32-token prefill (421 tok/s), decode 33 tok/s, 128K-context bench healthy (21.6 GiB resident, prefill 971 tok/s).
+- The device fault is root-caused and fixed: it was never the exl3 chain - the q4fast/prefillfast kernels were reading the dense mixer and dense projections as MLX-Q4 packed. Dense mixers now route through fn_ultra_hc_down/upmix (compiled via the new FN_ULTRA_HC define), dense projections fall back to fn_ultra_dense, and q4fast/prefillfast stay off for exl3. fn_router_dpas_1 validated standalone (tf-xpu-router-oracle PASS, 0 off).
+- XPU_DEBUG_SYNC=1 (registered env rule) names the faulting kernel per launch - kept as a permanent tool.
+- MTP: fc projections load via host dequantization (uploadFullExl3HostDequant); the MTP block itself stays off for qwen4 by design (DFlash2 drafter, no drafter checkpoint on this host). The ngram sidecar (128 x 1.25M trellis rows) is a scoped sub-project; PLE runs zero-filled meanwhile.
+- Teacher-forced 32-step receipt recorded (docs/xpu-exl3-qwen4/tf-64-exl3-b70.txt) for A/B vs a reference engine; whole-number logit spacing flagged for that review.
+- P4: the 262K cap is now a VRAM gate (static per-token state math). 512K correctly REFUSES on this card class (KV arithmetic exceeds 2x24GB with 19GiB weights) - the spec's "gate it, don't promise it" held. 128K/262K verified healthy.
+- P5 bench vs FP8 is blocked on artifact: no FP8 35B checkpoint exists on this host.
 
 ## Out of scope
 

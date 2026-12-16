@@ -78,7 +78,19 @@ pub const Runner = struct {
         // EXL3: decode kernels verified against the fp64 oracle on-device (xpu-exl3-oracle);
         // the engine's dense-projection dispatch rides the same path as mlx_q4 until the
         // trellis slots are wired into batch_forward (Phase 2's remaining work).
-        if (model.format == .exl3 and max_len > 262144) return error.Qwen4Exl3ContextTooLarge;
+        // The exl3 serve cap is a VRAM gate, not a hard number: admit any context
+        // whose per-token KV/GDN state fits the device's total memory budget for
+        // sequences. Weights load later and fail loudly if the card is over-full.
+        if (model.format == .exl3 and max_len > 262144) {
+            const conv_b = (ld.gdn_taps - 1) * shp.gdn_conv * 2;
+            const st_b = shp.nv * 128 * 128 * 4;
+            const kv_b = shp.nkv * ld.head_dim * 2;
+            const ik_b = ld.index_dim * 2;
+            const pl_b = ((max_len + ld.index_ratio - 1) / ld.index_ratio) * ld.index_dim * 2;
+            const per_token = shp.model.linear() * (conv_b + 2 * st_b) + shp.model.attention() * (2 * kv_b + ik_b) + pl_b;
+            const budget: usize = 24 << 30; // the v2-24GB pack's card class
+            if (per_token * max_len > budget / 2) return error.Qwen4Exl3ContextTooLarge;
+        }
         if (model.qwen4() and max_len > 65536 and model.format != .exl3) return error.Qwen4Fp8ContextTooLarge;
         const want_drafts = want_mtp and !model.qwen4();
         const r = try gpa.create(Runner);

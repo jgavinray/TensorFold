@@ -59,7 +59,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_A8_BITS", .scope = .xpu, .kind = .bit_width, .forms = "4 or 8" },
     .{ .name = "XPU_TP", .scope = .xpu, .kind = .u32, .only = &.{ 1, 2, 4 }, .forms = "1, 2 or 4" },
     .{ .name = "XPU_DUMP_H", .scope = .xpu, .kind = .path, .forms = "a file path without control characters" },
-    .{ .name = "XPU_CTX", .scope = .xpu, .kind = .positive, .min = 1, .max = 262144, .forms = "a whole context length from 1 to 262144" },
+    .{ .name = "XPU_CTX", .scope = .xpu, .kind = .positive, .min = 1, .max = 1048576, .forms = "a whole context length from 1 to 1048576 (admission is the engine's VRAM gate)" },
     .{ .name = "XPU_MTP", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (0 disables MTP drafting; default 1)" },
     .{ .name = "XPU_DEBUG_SYNC", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 syncs after every kernel launch; default 0)" },
     .{ .name = "XPU_MTP_DEPTH", .scope = .xpu, .kind = .u32, .min = 1, .max = 15, .forms = "a whole draft depth from 1 to 15 (default 6)" },
