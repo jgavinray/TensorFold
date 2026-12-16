@@ -14,6 +14,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
     if (std.mem.eql(u8, argv[2], "--check-checkpoint")) return checkCheckpoint(io, argv[1]);
+    if (std.mem.startsWith(u8, argv[2], "--concurrency=")) return concurrency(io, argv[1], argv[2][14..]);
 
     const steps: usize = if (argv.len > 3) try std.fmt.parseInt(usize, argv[3], 10) else 32;
     const env = @import("sys").environment;
@@ -256,6 +257,64 @@ fn prefillPlain(e: *Engine, prompt_ids: []const u32) !void {
         e.m.pos = e.r.cur.pos;
         t += n;
     }
+}
+
+/// The concurrency smoke: N engine sequence slots stepped round-robin through one
+/// engine, each fed its own continuation tokens; isolation = every stream's pos
+/// advanced by exactly its own step count and no state errors fired.
+fn concurrency(io: std.Io, dir: []const u8, spec: []const u8) !void {
+    const cgpa = std.heap.smp_allocator;
+    var it = std.mem.tokenizeScalar(u8, spec, ',');
+    const n_streams = try std.fmt.parseInt(usize, it.next() orelse "4", 10);
+    const ctx = try std.fmt.parseInt(usize, it.next() orelse "65536", 10);
+    const steps = try std.fmt.parseInt(usize, it.next() orelse "4", 10);
+    const env = @import("sys").environment;
+    const kv8 = env.read(bool, "XPU_KV8", false) catch false;
+    const tp = try env.read(u32, "XPU_TP", 1);
+    var e = try Engine.init(cgpa, io, dir, .{
+        .context = ctx,
+        .tp = tp,
+        .mtp = false,
+        .kv8 = kv8,
+    });
+    defer e.deinit();
+    std.debug.print("concurrency: {d} streams x {d} ctx, kv8={}, vram/rank={d:.2} GiB, loaded in {d:.1} s\n", .{
+        n_streams, ctx, kv8, @as(f64, @floatFromInt(e.allocatedBytesPerRank())) / (1 << 30), e.load_seconds,
+    });
+    var seqs: [8]*Engine.Sequence = undefined;
+    const t0 = eng.nowSec();
+    for (0..n_streams) |si| {
+        seqs[si] = try e.newSeq();
+        e.bind(seqs[si]);
+        var prompt: [8]u32 = undefined;
+        for (0..8) |j| prompt[j] = @intCast(1000 * (si + 1) + j);
+        try e.r.forwardPass(&prompt, true, .none, null);
+        e.m.pos = e.r.cur.pos;
+    }
+    const pre_s = eng.nowSec() - t0;
+    std.debug.print("prefill: {d} streams x 8 tokens in {d:.2} s\n", .{ n_streams, pre_s });
+    const t1 = eng.nowSec();
+    var pos_after: [8]u32 = undefined;
+    for (0..steps) |st_i| {
+        for (0..n_streams) |si| {
+            e.bind(seqs[si]);
+            const tok: u32 = @intCast(100_000 + 100 * si + st_i);
+            try e.feed(tok, false);
+            pos_after[si] = seqs[si].pos;
+        }
+    }
+    const dt = eng.nowSec() - t1;
+    std.debug.print("feed: {d} steps x {d} streams in {d:.2} s ({d:.1} stream-tok/s)\n", .{
+        steps, n_streams, dt, @as(f64, @floatFromInt(steps * n_streams)) / dt,
+    });
+    var ok = true;
+    for (0..n_streams) |si| {
+        const want: u32 = 8 + @as(u32, @intCast(steps));
+        std.debug.print("stream {d}: pos={d} want={d}\n", .{ si, pos_after[si], want });
+        if (pos_after[si] != want) ok = false;
+    }
+    if (!ok) return error.StreamIsolation;
+    std.debug.print("PASS: {d} concurrent streams isolated\n", .{n_streams});
 }
 
 fn teacherForced(e: *Engine, prompt: []const u32, labels: []const u32) !void {
