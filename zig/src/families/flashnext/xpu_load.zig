@@ -324,7 +324,7 @@ fn exl3Root(buf: []u8, root: []const u8) ![]const u8 {
     return std.fmt.bufPrint(buf, "model.language_model.{s}", .{root[rest..]});
 }
 
-fn uploadExl3Part(d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, n0: usize) !weights.Exl3Part {
+fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, n0: usize) !weights.Exl3Part {
     var buf: [320]u8 = undefined;
     const tr = try store.hold(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}));
     if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
@@ -336,10 +336,18 @@ fn uploadExl3Part(d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize
     const svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix}));
     if (svh.dtype != .f16 or svh.shape[0] != n) return error.UnexpectedTensor;
     _ = try store.hold(try std.fmt.bufPrint(&buf, "{s}.mul1", .{prefix}));
+    const zeros_k = try gpa.alloc(u8, 16 * k * 2);
+    defer gpa.free(zeros_k);
+    @memset(zeros_k, 0);
+    const zeros_n = try gpa.alloc(u8, 16 * n * 4);
+    defer gpa.free(zeros_n);
+    @memset(zeros_n, 0);
     return .{
         .tr = try d.upload(tr.bytes),
         .suh = try d.upload(suh.bytes),
         .svh = try d.upload(svh.bytes),
+        .xt = try d.upload(zeros_k),
+        .yf = try d.upload(zeros_n),
         .n = n,
         .k = k,
         .n0 = n0,
@@ -356,7 +364,7 @@ fn uploadExl3Slot(gpa: std.mem.Allocator, d: *Dev, store: *Store, root_exl3: []c
     var nt: usize = 0;
     for (parts) |p| {
         const prefix = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ root_exl3, p.name });
-        const part = try uploadExl3Part(d, store, prefix, p.n, p.k, n0);
+        const part = try uploadExl3Part(gpa, d, store, prefix, p.n, p.k, n0);
         try out.append(gpa, part);
         n0 += p.n;
         nt += p.n;
@@ -642,7 +650,7 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
             var ebuf: [320]u8 = undefined;
             // lm_head ships as a trellis group at head_bits (12 halves for 6-bit heads)
             const head_prefix = try std.fmt.bufPrint(&ebuf, "model.language_model.lm_head", .{});
-            const head_part = uploadExl3Part(d, &store, head_prefix, shp.vocab_per, model.hidden, 0) catch |err| switch (err) {
+            const head_part = uploadExl3Part(gpa, d, &store, head_prefix, shp.vocab_per, model.hidden, 0) catch |err| switch (err) {
                 error.MissingTensor => null, // some packs keep the head at source precision
                 else => return err,
             };
