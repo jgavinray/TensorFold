@@ -11,10 +11,10 @@
 //! fp32 form, so prompt-vs-decode logits differ by up to half an fp16 ulp per weight
 //! until the variants match (pr3-prompt-kernel-design.md, Measured/Contract notes).
 const std = @import("std");
-const dev = @import("dev.zig");
-const fwd = @import("forward.zig");
-const load = @import("load.zig");
-const exl3_model = @import("exl3_model.zig");
+const dev = @import("xpu_store.zig");
+const fwd = @import("xpu_forward.zig");
+const load = @import("xpu_load.zig");
+const exl3_model = @import("xpu_exl3_model.zig");
 const off = dev.off;
 
 /// The fused per-slot launch's part descriptor: the kernel-side PartDesc (exl3_h.cl) with

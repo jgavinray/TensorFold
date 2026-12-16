@@ -7,8 +7,8 @@
 //! forward_exl3.zig launches against these buffers; nothing here runs per token.
 const std = @import("std");
 const core = @import("core"); // exl3_format (Codebook, unpackSigns, Mul1Mul) and exl3_load.Summary
-const dev = @import("dev.zig");
-const load = @import("load.zig");
+const dev = @import("xpu_store.zig");
+const load = @import("xpu_load.zig");
 const Checkpoint = dev.Checkpoint;
 const Dev = dev.Dev;
 const Proj = load.Proj;
