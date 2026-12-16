@@ -75,6 +75,11 @@ pub const Engine = struct {
     seqs: [64]?*fwd.Seq = @splat(null),
     m: struct { pos: u32 = 0 } = .{},
 
+    /// XPU_DEBUG_SYNC=1: sync after every kernel launch (fault isolation).
+    pub fn setDebugSync(e: *Engine) void {
+        for (0..e.r.tp) |rk| e.r.devs[rk].debug_sync = true;
+    }
+
     pub fn init(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, o: Options) !*Engine {
         const t0 = nowSec();
         const e = try gpa.create(Engine);

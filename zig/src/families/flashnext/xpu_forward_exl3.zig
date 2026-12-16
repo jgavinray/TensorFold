@@ -347,17 +347,22 @@ pub fn linearSlot(d: *dev.Dev, slot: *const weights.Exl3Slot, x: *anyopaque, y: 
     var n0: usize = 0;
     for (slot.parts) |p| {
         const xt = p.xt orelse return error.Exl3NoPartStaging;
-        const yf = p.yf orelse return error.Exl3NoPartStaging;
+        _ = p.yf; // bisect: decode/yscale disabled
         const gx_xform: u32 = @intCast(p.k / 128);
         try d.launch(kerns.xform, .{ .x = gx_xform, .y = @intCast(rows) }, .{ x, p.suh, xt, @as(i32, @intCast(p.k)), rows_i });
         // The slice pair: decode2_t1_slice_h writes fp32 YF [kslices][NT]; the sum
         // kernel folds the slices, applies the exit rot and svh into fp16 y.
-        try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), rows_i, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
+        std.debug.print("EXL3 decode WOULD launch n={d} k={d}\n", .{ p.n, p.k });
+        // decode disabled for bisect
+        // try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), rows_i, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
         // y is pitched at the fused slot's width; this part writes at its column
         // base n0. The sum kernel indexes Y[row * NT + n] with n local to the part,
         // so pass the base pointer advanced by n0 halves and the slot pitch.
         const y_base: *anyopaque = @ptrFromInt(@intFromPtr(y) + n0 * 2);
-        try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 128), .y = @intCast(rows) }, .{ yf, y_base, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(slot.nt)), rows_i, @as(i32, 1) });
+        _ = y_base;
+        std.debug.print("EXL3 yscale WOULD launch n={d}\n", .{p.n});
+        // yscale disabled for bisect
+        // try d.launch(kerns.yscale, .{ .x = @intCast(p.n / 128), .y = @intCast(rows) }, .{ yf, y_base, p.svh, @as(i32, @intCast(p.n)), @as(i32, @intCast(slot.nt)), rows_i, @as(i32, 1) });
         n0 += p.n;
     }
     return true;
@@ -404,6 +409,7 @@ pub fn slotFor(d: *dev.Dev, k: usize, n: usize) ?*const weights.Exl3Slot {
 /// False means no exl3 slot covers this geometry (caller falls through to q4fast).
 pub fn dispatchLinear(d: *dev.Dev, q: anytype, x: *anyopaque, y: *anyopaque, rows: usize, f32_out: bool) !bool {
     if (rows > 16 or d.exl3 == null) return false;
+    if (q.n > 100000) return false; // HEAD-BISECT: skip the head chain entirely
 
     const slot = slotFor(d, q.k, q.n) orelse return false;
     return linearSlot(d, slot, x, y, rows, f32_out);

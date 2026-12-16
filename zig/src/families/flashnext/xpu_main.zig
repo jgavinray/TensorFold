@@ -81,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
         .ple_async = ple_async,
     });
     defer e.deinit();
+    if (env.read(bool, "XPU_DEBUG_SYNC", false) catch false) e.setDebugSync();
     e.r.ngram.waitWarm();
 
     std.debug.print(

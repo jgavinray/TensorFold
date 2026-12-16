@@ -228,6 +228,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     try d.launch(ck.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
     if (d.model.format == .exl3) {
+        if (rows > 16) return error.Exl3MoePrefillPending; // MOE-BISECT: grouped kernel validity at prefill sizes unknown
         const routed = d.exl3_routed.?;
         const kerns = d.exl3_kernels.?;
         const max_grp: u32 = @intCast(@min(rows * d.model.topk, shp.local_e + (rows * d.model.topk) / 32));

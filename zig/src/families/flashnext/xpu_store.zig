@@ -202,6 +202,7 @@ pub const Dev = struct {
     exl3_kernels: ?@import("xpu_weights.zig").Exl3Kernels = null,
     exl3_routed: ?@import("xpu_weights.zig").Exl3Routed = null,
     exl3_shared: ?@import("xpu_weights.zig").Exl3Shared = null,
+    debug_sync: bool = false, // XPU_DEBUG_SYNC=1: sync after every launch (fault isolation)
     kf_fuse: ?q4fast.FuseKernels = null,
     kf_prefill: ?prefill.Kernels = null,
     base_mod: ze.H = null,
@@ -443,6 +444,12 @@ pub const Dev = struct {
     pub fn launch(d: *Dev, k: ze.H, groups: ze.GroupCount, args: anytype) !void {
         inline for (args, 0..) |v, i| try d.g.arg(k, @intCast(i), v);
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
+        if (d.debug_sync) {
+            d.sync() catch |err| {
+                std.debug.print("XPU_DEBUG_SYNC: launch of kernel handle {x} (groups {d}x{d}) FAULTED: {s}\n", .{ @intFromPtr(k), groups.x, groups.y, @errorName(err) });
+                return err;
+            };
+        }
     }
 };
 
