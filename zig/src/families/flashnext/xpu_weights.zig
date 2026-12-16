@@ -107,11 +107,23 @@ pub fn dense(gpa: std.mem.Allocator, d: *store_mod.Dev, source: []const u8, n: u
 pub fn rows(store: *store_mod.Store, prefix: []const u8, n: usize, k: usize) ![]const u8 {
     var buf: [256]u8 = undefined;
     const t = try store.hold(try std.fmt.bufPrint(&buf, "{s}.weight", .{prefix}));
-    if (!t.is(.bf16, &.{ n, k }) or t.bytes.len != n * k * 2) {
-        std.log.err("{s}.weight: expected BF16 [{d}, {d}], got {t} {any}", .{ prefix, n, k, t.dtype, t.shape[0..t.rank] });
-        return error.UnexpectedTensor;
+    if (t.is(.bf16, &.{ n, k }) and t.bytes.len == n * k * 2) return t.bytes;
+    // EXL3 packs keep the fp32-accumulation glue at fp16; convert to bf16 bits so
+    // every downstream kernel keeps its single dtype convention.
+    if (t.dtype == .f16 and t.bytes.len == n * k * 2) {
+        const out = try store.gpa.alloc(u8, t.bytes.len);
+        errdefer store.gpa.free(out);
+        for (0..n * k) |i| {
+            const h: u16 = std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little);
+            const bits: u32 = @bitCast(@as(f32, @floatCast(@as(f16, @bitCast(h)))));
+            const rounded: u32 = bits + 0x7FFF + ((bits >> 16) & 1);
+            std.mem.writeInt(u16, out[2 * i ..][0..2], @intCast(rounded >> 16), .little);
+        }
+        try store.converted.append(store.gpa, out);
+        return out;
     }
-    return t.bytes;
+    std.log.err("{s}.weight: expected BF16 [{d}, {d}], got {t} {any}", .{ prefix, n, k, t.dtype, t.shape[0..t.rank] });
+    return error.UnexpectedTensor;
 }
 
 pub fn experts(gpa: std.mem.Allocator, d: *store_mod.Dev, store: *store_mod.Store, mlp: []const u8, projection: []const u8, n: usize, k: usize, first: usize, count: usize) !Projection {

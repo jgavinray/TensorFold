@@ -524,3 +524,59 @@ KERNEL(16) void exl3_yscale_sum_fused(PartDesc P0, PartDesc P1, PartDesc P2, Par
     Y[(long)row * NT + nn] = convert_half_rte(v[j] * 0.08838834764831845f * (float)SVH[nn]);
   }
 }
+// MOE glue shared with the fp8 image (fn_moe_head.cl carries the originals).
+// These are plain fp32 combine kernels with no trellis content; the shapes come
+// from the including build's defines when present, with 35B fallbacks here.
+#ifndef FN_HIDDEN
+#define FN_HIDDEN 2048
+#endif
+#ifndef FN_HC_RANK
+#define FN_HC_RANK 256
+#endif
+#ifndef FN_EXPERTS
+#define FN_EXPERTS 256
+#endif
+#ifndef FN_TOPK
+#define FN_TOPK 8
+#endif
+#ifndef FN_EXPERT_WIDTH
+#define FN_EXPERT_WIDTH 512
+#endif
+#ifndef FN_UP_STEP
+#define FN_UP_STEP 4
+#endif
+#ifndef FN_EXPERT_SLOTS
+#define FN_EXPERT_SLOTS (FN_TOPK + 1)
+#endif
+
+KERNEL(256) void fn_split_columns(global const ushort *X, global ushort *Y, int half_width) {
+  const long r = get_group_id(1);
+  const long rows = get_num_groups(1);
+  const int col = get_global_id(0);
+  if (col >= half_width) return;
+  Y[r * half_width + col] = X[r * 2 * half_width + col];
+  Y[(rows + r) * half_width + col] = X[r * 2 * half_width + half_width + col];
+}
+
+// TP=2 owns two adjacent TP=4 expert quarters. Keep each quarter's slot order and shared partial.
+KERNEL(256) void fn_moe_combine_pair(global const float *MOE_DOWN, global const float *SH_FIRST,
+                                    global const float *SH_SECOND, global const int *ACTIVE,
+                                    global const int *ROW_LIST, global const float *WTS,
+                                    global float *FIRST, global float *SECOND) {
+  const int col = get_global_id(0);
+  const long r = get_group_id(1);
+  float first = 0.0f, second = 0.0f;
+  for (int c = 0; c < FN_TOPK; c++) {
+    const int pair = ROW_LIST[r * FN_EXPERT_SLOTS + c];
+    if (pair < 0) break;
+    const int active = ACTIVE[pair];
+    const float w = WTS[r * FN_EXPERT_SLOTS + ((active >> 10) & 0xf)];
+    const float val = MOE_DOWN[(long)pair * FN_HIDDEN + col];
+    if ((active & 0x3ff) < FN_EXPERTS / 4) first = fma(val, w, first);
+    else second = fma(val, w, second);
+  }
+  const long at = r * FN_HIDDEN + col;
+  const float shared_weight = WTS[r * FN_EXPERT_SLOTS + FN_TOPK];
+  FIRST[at] = fma(SH_FIRST[at], shared_weight, first);
+  SECOND[at] = fma(SH_SECOND[at], shared_weight, second);
+}

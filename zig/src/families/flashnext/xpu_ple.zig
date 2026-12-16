@@ -397,6 +397,31 @@ pub const Ngram = struct {
     }
 
     pub fn initWithFormat(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, format: @import("xpu_shape.zig").Format) !Ngram {
+        // EXL3 ships the n-gram table as a trellis sidecar (ngram_embedding.safetensors)
+        // with its own reader, not the MLX shard layout this struct owns. Return an empty
+        // table here; the sidecar gathers land with the PLE phase.
+        if (format == .exl3) {
+            const cfg = try readSpec(gpa, io, model_dir);
+            const g: Ngram = .{
+                .gpa = gpa,
+                .io = io,
+                .hash = try Hash.init(.{
+                    .vocab = cfg.vocab,
+                    .ngram = cfg.ngram,
+                    .per = cfg.per,
+                    .base = cfg.base,
+                    .divisor = cfg.divisor,
+                    .shards = cfg.shards,
+                    .seed = cfg.seed,
+                    .eos = cfg.eos,
+                    .ple_dim = cfg.ple_dim,
+                    .ple_index = cfg.ple_index,
+                }),
+                .scale = 1.0,
+                .format = format,
+            };
+            return g;
+        }
         const fp8 = format == .fp8;
         const stored_hash = format != .mlx_q4;
         const cfg = try readSpec(gpa, io, model_dir);

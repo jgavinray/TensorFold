@@ -318,6 +318,12 @@ fn packRouterTiles(gpa: std.mem.Allocator, d: *Dev, router_host: []const u16) !*
 
 /// The checkpoint's EXL3 tensor prefix for a layer (the checkpoint ships
 /// model.language_model.layers.N; the flashnext loader's root is its mlx twin).
+fn bf16BitsOf(v: f32) u16 {
+    const bits: u32 = @bitCast(v);
+    const rounded: u32 = bits + 0x7FFF + ((bits >> 16) & 1);
+    return @intCast(rounded >> 16);
+}
+
 fn exl3Root(buf: []u8, root: []const u8) ![]const u8 {
     // root: language_model.model.layers.N -> model.language_model.layers.N
     const rest = std.mem.lastIndexOf(u8, root, "layers.") orelse return error.UnexpectedTensor;
@@ -327,14 +333,26 @@ fn exl3Root(buf: []u8, root: []const u8) ![]const u8 {
 fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize, n0: usize) !weights.Exl3Part {
     var buf: [320]u8 = undefined;
     const tr = try store.hold(try std.fmt.bufPrint(&buf, "{s}.trellis", .{prefix}));
-    if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
+    if (tr.dtype != .i16 or tr.rank < 3) {
+        std.debug.print("EXL3 part {s}: trellis dtype={s} rank={d}\n", .{ prefix, @tagName(tr.dtype), tr.rank });
+        return error.UnexpectedTensor;
+    }
     const words = tr.shape[tr.rank - 1];
-    if (words < 16 or words > 128 or words % 8 != 0) return error.UnexpectedTensor;
+    if (words < 16 or words > 128 or words % 8 != 0) {
+        std.debug.print("EXL3 part {s}: trellis words={d}\n", .{ prefix, words });
+        return error.UnexpectedTensor;
+    }
     const halves: u16 = @intCast(words / 8);
     const suh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.suh", .{prefix}));
-    if (suh.dtype != .f16 or suh.shape[0] != k) return error.UnexpectedTensor;
+    if (suh.dtype != .f16 or suh.shape[0] != k) {
+        std.debug.print("EXL3 part {s}: suh shape0={d} want k={d}\n", .{ prefix, suh.shape[0], k });
+        return error.UnexpectedTensor;
+    }
     const svh = try store.hold(try std.fmt.bufPrint(&buf, "{s}.svh", .{prefix}));
-    if (svh.dtype != .f16 or svh.shape[0] != n) return error.UnexpectedTensor;
+    if (svh.dtype != .f16 or svh.shape[0] != n) {
+        std.debug.print("EXL3 part {s}: svh shape0={d} want n={d}\n", .{ prefix, svh.shape[0], n });
+        return error.UnexpectedTensor;
+    }
     _ = try store.hold(try std.fmt.bufPrint(&buf, "{s}.mul1", .{prefix}));
     const zeros_k = try gpa.alloc(u8, 16 * k * 2);
     defer gpa.free(zeros_k);
@@ -386,14 +404,29 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
     const router_host = try gpa.alloc(u16, (d.model.experts + 1) * d.model.hidden);
     defer gpa.free(router_host);
     const gate_t = try store.hold(try std.fmt.bufPrint(&buf, "{s}.gate.weight", .{mlp_root}));
-    if (!gate_t.is(.bf16, &.{ d.model.experts, d.model.hidden })) return error.UnexpectedTensor;
-    @memcpy(std.mem.sliceAsBytes(router_host[0 .. d.model.experts * d.model.hidden]), gate_t.bytes);
+    // EXL3 packs keep the fp32-accumulation glue at fp16; the mlx packs use bf16.
+    if (!gate_t.is(.bf16, &.{ d.model.experts, d.model.hidden }) and !(d.model.format == .exl3 and gate_t.is(.f16, &.{ d.model.experts, d.model.hidden }))) return error.UnexpectedTensor;
+    if (gate_t.dtype == .f16) {
+        for (0..d.model.experts * d.model.hidden) |i| {
+            const h: u16 = std.mem.readInt(u16, gate_t.bytes[i * 2 ..][0..2], .little);
+            router_host[i] = bf16BitsOf(@floatCast(@as(f16, @bitCast(h))));
+        }
+    } else {
+        @memcpy(std.mem.sliceAsBytes(router_host[0 .. d.model.experts * d.model.hidden]), gate_t.bytes);
+    }
 
     const sg_w_name = try std.fmt.bufPrint(&buf, "{s}.shared_expert_gate.weight", .{mlp_root});
     const sg_w_t = try store.hold(sg_w_name);
-    if (sg_w_t.dtype == .bf16) {
-        if (!sg_w_t.is(.bf16, &.{ 1, d.model.hidden })) return error.UnexpectedTensor;
-        @memcpy(std.mem.sliceAsBytes(router_host[d.model.experts * d.model.hidden ..]), sg_w_t.bytes);
+    if (sg_w_t.dtype == .bf16 or (d.model.format == .exl3 and sg_w_t.dtype == .f16)) {
+        if (!sg_w_t.is(sg_w_t.dtype, &.{ 1, d.model.hidden })) return error.UnexpectedTensor;
+        if (sg_w_t.dtype == .f16) {
+            for (0..d.model.hidden) |i| {
+                const h: u16 = std.mem.readInt(u16, sg_w_t.bytes[i * 2 ..][0..2], .little);
+                router_host[d.model.experts * d.model.hidden + i] = bf16BitsOf(@floatCast(@as(f16, @bitCast(h))));
+            }
+        } else {
+            @memcpy(std.mem.sliceAsBytes(router_host[d.model.experts * d.model.hidden ..]), sg_w_t.bytes);
+        }
     } else {
         const sg_prefix = try std.fmt.bufPrint(&pbuf, "{s}.shared_expert_gate", .{mlp_root});
         const sg = try holdTriple(store, &buf, sg_prefix);
@@ -423,8 +456,9 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         const eroot = try exl3Root(&ebuf, root);
         // fused attention input (qkv + z) as one slot; out projection; HC down/upmix;
         // shared expert gate/up; routed down. Part n/k from the shape, same as fp8's.
+        // The pack fuses q and k with v in in_proj_qkv (2*qk + v rows) and keeps z separate.
         lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, &.{
-            .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp), .k = d.model.hidden },
+            .{ .name = "linear_attn.in_proj_qkv", .n = 2 * full_qk_attn(shp) + full_v_attn(shp), .k = d.model.hidden },
             .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden },
         });
         lw.exl3_out = try uploadExl3Slot(gpa, d, store, eroot, &.{
@@ -435,9 +469,8 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
             .{ .name = "mlp.shared_expert.up_proj", .n = d.model.expert_width, .k = d.model.hidden },
             .{ .name = "mlp.shared_expert.down_proj", .n = d.model.hidden, .k = d.model.expert_width },
         });
-        lw.exl3_router = try uploadExl3Slot(gpa, d, store, eroot, &.{
-            .{ .name = "mlp.gate", .n = d.model.experts, .k = d.model.hidden },
-        });
+        // The router ships as plain fp16 dense [experts, hidden], not trellis: the
+        // dense router path above already packs it, so no slot here.
     }
     if (linear) {
         var lp_buf: [160]u8 = undefined;
@@ -454,14 +487,18 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
         };
         const z_spans = [_]Span{.{ .from = attention_rank * v, .len = v }};
         const ba_spans = [_]Span{.{ .from = attention_rank * shp.nv, .len = shp.nv }};
-        lw.proj = try uploadStitched(gpa, pool, d, store, lp, d.model.hidden, &.{
-            .{ .suffix = ".in_proj_qkv", .full_n = full_conv, .spans = &qkv_spans },
-            .{ .suffix = ".in_proj_z", .full_n = full_v, .spans = &z_spans },
-            .{ .suffix = ".in_proj_b", .full_n = d.model.v_heads, .spans = &ba_spans },
-            .{ .suffix = ".in_proj_a", .full_n = d.model.v_heads, .spans = &ba_spans },
-        });
-        const out_key = try std.fmt.bufPrint(&pbuf, "{s}.out_proj", .{lp});
-        lw.out = try uploadPartitions(gpa, pool, d, store, out_key, full_v, attention_rank, shp.gdn_vdim, shp.pairedPartials());
+        if (d.model.format != .exl3) {
+            // The exl3 pack's proj/out live in the trellis slots above; the stitched
+            // load here reads MLX-Q4 shard tensors that don't exist there.
+            lw.proj = try uploadStitched(gpa, pool, d, store, lp, d.model.hidden, &.{
+                .{ .suffix = ".in_proj_qkv", .full_n = full_conv, .spans = &qkv_spans },
+                .{ .suffix = ".in_proj_z", .full_n = full_v, .spans = &z_spans },
+                .{ .suffix = ".in_proj_b", .full_n = d.model.v_heads, .spans = &ba_spans },
+                .{ .suffix = ".in_proj_a", .full_n = d.model.v_heads, .spans = &ba_spans },
+            });
+            const out_key = try std.fmt.bufPrint(&pbuf, "{s}.out_proj", .{lp});
+            lw.out = try uploadPartitions(gpa, pool, d, store, out_key, full_v, attention_rank, shp.gdn_vdim, shp.pairedPartials());
+        }
 
         const conv_t = try store.hold(try std.fmt.bufPrint(&buf, "{s}.conv1d.weight", .{lp}));
         if (conv_t.dtype != .bf16 or conv_t.dim(0) != full_conv or conv_t.bytes.len != full_conv * gdn_taps * 2) return error.UnexpectedTensor;
@@ -542,6 +579,7 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
     if (d.model.format == .tfq) return lw;
     const first_e = rk * shp.local_e;
     if (d.model.qwen4()) {
+        if (d.model.format == .exl3) return error.Exl3RoutedExpertsPending; // P3: the grouped trellis expert kernel
         lw.routed_gate = try weights.experts(gpa, d, store, mlp_root, "gate_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
         lw.routed_up = try weights.experts(gpa, d, store, mlp_root, "up_proj", d.model.expert_width, d.model.hidden, first_e, shp.local_e);
         lw.routed_down = try weights.experts(gpa, d, store, mlp_root, "down_proj", d.model.hidden, d.model.expert_width, first_e, shp.local_e);

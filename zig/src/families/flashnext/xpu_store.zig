@@ -222,7 +222,10 @@ pub const Dev = struct {
             // logits); its projections launch from the exl3 image selected in xpu_load.
             .exl3 => if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext,
         };
-        const m = try d.g.module(image);
+        const m = d.g.module(image) catch |err| {
+            std.debug.print("XPU: base module FAILED: {s}\n", .{@errorName(err)});
+            return err;
+        };
         d.base_mod = m;
         const mg = try d.g.module(if (model.layers == 40) &kbin.flashnext35_gdnexact else &kbin.flashnext_gdnexact);
         const gdn_wg: u32 = if (model.layers == 40) 512 else 768;
@@ -270,8 +273,23 @@ pub const Dev = struct {
             .moe_sh_up_1 = try d.loadK(m, "fn_moe_sh_up_1", 64),
             .moe_sh_up_dpas = try d.loadK(m, "fn_moe_sh_up_dpas", 128),
             .moe_combine = try d.loadK(m, "fn_moe_combine", 256),
-            .moe_combine_pair = if (model.qwen4()) try d.loadK(m, "fn_moe_combine_pair", 256) else null,
-            .split_columns = if (model.qwen4()) try d.loadK(m, "fn_split_columns", 256) else null,
+            .moe_combine_pair = if (model.qwen4()) blk: {
+                // The combine glue lives in the fp8 image for fp8 checkpoints; the
+                // flashnext35 image carries no copy, so EXL3 loads it from the exl3
+                // image (fn_exl3.cl also carries the two glue kernels).
+                if (model.format == .exl3 and model.layers == 40) {
+                    const em0 = try d.g.module(&kbin.flashnext35_exl3);
+                    break :blk try d.loadK(em0, "fn_moe_combine_pair", 256);
+                }
+                break :blk try d.loadK(m, "fn_moe_combine_pair", 256);
+            } else null,
+            .split_columns = if (model.qwen4()) blk: {
+                if (model.format == .exl3 and model.layers == 40) {
+                    const em0 = try d.g.module(&kbin.flashnext35_exl3);
+                    break :blk try d.loadK(em0, "fn_split_columns", 256);
+                }
+                break :blk try d.loadK(m, "fn_split_columns", 256);
+            } else null,
             .logits_part = try d.loadK(m, "fn_logits_part", 256),
             .logits_best = try d.loadK(m, "fn_logits_best", 256),
             .topk64_part = try d.loadK(m, "fn_topk64_part", 64),
@@ -279,7 +297,7 @@ pub const Dev = struct {
         };
         if (want_ctrl_fast) d.kf_ctrl = try ctrl_fast.loadKernels(&d);
         if (model.format == .exl3) {
-            const em = try d.g.module(&kbin.flashnext_exl3);
+            const em = try d.g.module(if (model.layers == 40) &kbin.flashnext35_exl3 else &kbin.flashnext_exl3);
             d.exl3_kernels = .{
                 .xform = try d.loadK(em, "exl3_xform_h", 16),
                 .decode = try d.loadK(em, "exl3_decode2_h", 16),
@@ -304,9 +322,18 @@ pub const Dev = struct {
     }
 
     pub fn loadK(d: *Dev, m: ze.H, name: [*:0]const u8, wg: u32) !ze.H {
-        const k = try d.g.kernel(m, name);
-        try ze.check(d.g.api.zeKernelSetGroupSize(k, wg, 1, 1));
-        try d.g.indirect(k);
+        const k = d.g.kernel(m, name) catch |err| {
+            std.debug.print("XPU: kernel {s} FAILED: {s}\n", .{ name, @errorName(err) });
+            return err;
+        };
+        ze.check(d.g.api.zeKernelSetGroupSize(k, wg, 1, 1)) catch |err| {
+            std.debug.print("XPU: kernel {s} wg={d} SetGroupSize FAILED: {s}\n", .{ name, wg, @errorName(err) });
+            return err;
+        };
+        d.g.indirect(k) catch |err| {
+            std.debug.print("XPU: kernel {s} indirect FAILED: {s}\n", .{ name, @errorName(err) });
+            return err;
+        };
         return k;
     }
 
@@ -358,7 +385,10 @@ pub const Dev = struct {
     }
 
     pub fn upload(d: *Dev, bytes: []const u8) !*anyopaque {
-        const p = try d.allocBuf(bytes.len);
+        const p = d.allocBuf(bytes.len) catch |err| {
+            std.debug.print("XPU: upload alloc {d} MiB FAILED: {s} (used {d:.2} GiB)\n", .{ bytes.len >> 20, @errorName(err), @as(f64, @floatFromInt(d.allocated)) / (1 << 30) });
+            return err;
+        };
         try d.copyIn(p, bytes);
         return p;
     }
@@ -455,6 +485,8 @@ pub const Store = struct {
     held: std.ArrayList(Held) = .empty,
     released: std.ArrayList(Held) = .empty,
     norm_offset: f32 = 0,
+    /// Buffers converted from fp16 glue for the exl3 packs; freed with the store.
+    converted: std.ArrayList([]u8) = .empty,
 
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Store {
         const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
@@ -475,6 +507,8 @@ pub const Store = struct {
             self.gpa.free(h.rel);
         }
         self.released.deinit(self.gpa);
+        for (self.converted.items) |b| self.gpa.free(b);
+        self.converted.deinit(self.gpa);
         if (self.file) |*f| f.close();
         self.file = null;
         if (self.rel.len != 0) self.gpa.free(self.rel);
@@ -609,6 +643,9 @@ pub fn asF32(gpa: std.mem.Allocator, t: Tensor) ![]f32 {
         for (out, 0..) |*o, i| o.* = @bitCast(std.mem.readInt(u32, t.bytes[4 * i ..][0..4], .little));
     } else if (t.dtype == .bf16 and t.bytes.len == out.len * 2) {
         for (out, 0..) |*o, i| o.* = promote(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little));
+    } else if (t.dtype == .f16 and t.bytes.len == out.len * 2) {
+        // EXL3 packs keep the fp32-accumulation glue at fp16; promote like bf16.
+        for (out, 0..) |*o, i| o.* = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, t.bytes[2 * i ..][0..2], .little))));
     } else return error.UnexpectedTensor;
     return out;
 }
