@@ -48,6 +48,11 @@ From `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB`:
   `exl3_checkpoint.zig` sidecarMetadata admits K4/K8 only.
 - Vision tower ships at source precision (0.83 GiB) — skip, as the Oct loader did.
 
+## Session 10 status (TP=2 loader complete; runtime reduce suspect pinned)
+- TP=2 loader: per-component GDN qkv sub-parts (q|k|v full bases), rank-sliced in_proj_a/b, flexible suh/svh handling, head per rank, trellis n-tile axis slicing (tr is [k/16][n/16][words]). Both ranks load all layers (10.9 GiB/rank). TP=1 green (fallback path unchanged; smoke tokens identical).
+- TP=2 runtime: forwardPass completes; layer trace (XPU_TP2_TRACE) shows a.h row 0 IDENTICAL across all layers on both ranks (2e54fae2...) while TP=1 drifts normally - the layer contributions never reach a.h. All writers (attn/GDN out via outputPartialsSlot f32, moe combine_pair) route f32 into the comm send bufs per code; the remaining suspect is the comm step/ring-slot pairing between the writers' currentSendBuf and allReduceF32's internal step (an extra currentSendBuf call anywhere in the exl3 dispatch desyncs the ring). Next: audit every currentSendBuf call site in the exl3 path against the mlx call order.
+- New tooling: XPU_TP2_TRACE (per-rank a.h digests after attention finish), XPU_TP2_PROBE (head shard digests).
+
 ## Session 9 status (state race FIXED; TP=2 in progress)
 - The cross-cycle divergence is SOLVED: stale pm/pl sparse-attention partials read before fully written; reset now zeroes pm+pl by default (XPU_ZERO_QSAP=1). The twice-receipt is byte-identical across cycles and processes; every sliced sweep trial (2048..256) equal=true across runs.
 - New permanent tooling: stateDigest (82 per-rank buffer checksums, XPU_STATE_DIFF=1), the XPU_ZERO_* bisect gates, fn_qsa_select/fn_qsa_topk512 identity-write fix, XPU_TP2_PROBE head-shard digests.

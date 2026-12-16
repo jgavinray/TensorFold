@@ -349,6 +349,20 @@ pub const Runner = struct {
                 }
             }
             if (sp_hc) try sp_hc_mod.layerAttnFinish(r, rows, l) else try tp_hc.finishLayerAttn(r, l, rows, br_dst[0..r.tp], fuse_hc);
+            if (@import("sys").environment.read(bool, "XPU_TP2_TRACE", false) catch false) {
+                if (l < 48 and (l < 3 or l % 8 == 0)) for (0..r.tp) |rk| {
+                    const d = &r.devs[rk];
+                    const a = &r.acts[rk];
+                    if (d.staging.len == 0) {
+                        const cap: usize = 8 << 20;
+                        d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                    }
+                    try d.sync();
+                    try d.copy(d.staging.ptr, a.h, 64);
+                    try d.sync();
+                    std.debug.print("TP2 l={d} rk={d} h0={x:0>16}\n", .{ l, rk, std.hash.XxHash64.hash(0, d.staging[0..64]) });
+                };
+            }
             for (0..r.tp) |rk| {
                 const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else r.acts[rk].branch;
                 try r.moeRank(rk, &r.weights[rk].layers[l], rows, moe_dst);

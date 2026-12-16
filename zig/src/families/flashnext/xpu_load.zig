@@ -417,10 +417,10 @@ fn uploadExl3Slot(gpa: std.mem.Allocator, d: *Dev, store: *Store, root_exl3: []c
     var nt: usize = 0;
     for (parts) |p| {
         const prefix = try std.fmt.bufPrint(&buf, "{s}.{s}", .{ root_exl3, p.name });
-        const part = if (p.full_base != null and tp > 1) blk: {
-            const fb = p.full_base.?;
-            break :blk try uploadExl3PartFull(gpa, d, store, prefix, p.n, p.k, n0, rk, tp, fb, p.full_len orelse p.n * tp);
-        } else try uploadExl3Part(gpa, d, store, prefix, p.n, p.k, n0, rk, tp);
+        const part = if (p.full_base) |fb|
+            try uploadExl3PartFull(gpa, d, store, prefix, p.n, p.k, n0, rk, tp, fb, p.full_len orelse p.n * tp)
+        else
+            try uploadExl3Part(gpa, d, store, prefix, p.n, p.k, n0, rk, tp);
         try out.append(gpa, part);
         n0 += p.n;
         nt += p.n;
@@ -575,10 +575,10 @@ fn loadLayerRank(gpa: std.mem.Allocator, pool: ?*host_pool.Pool, d: *Dev, store:
             // engine's rank split is contiguous WITHIN each component, so the fused
             // qkv part is uploaded as three sub-parts with their own full bases.
             lw.exl3_proj = try uploadExl3Slot(gpa, d, store, eroot, rk, shp.tp, &.{
-                .{ .name = "linear_attn.in_proj_qkv", .n = full_qk_attn(shp), .k = d.model.hidden, .full_base = 0, .full_len = full_nk * 128 },
-                .{ .name = "linear_attn.in_proj_qkv", .n = full_qk_attn(shp), .k = d.model.hidden, .full_base = full_nk * 128, .full_len = full_nk * 128 },
-                .{ .name = "linear_attn.in_proj_qkv", .n = full_v_attn(shp), .k = d.model.hidden, .full_base = 2 * full_nk * 128, .full_len = full_nv * 128 },
-                .{ .name = "linear_attn.in_proj_z", .n = full_v_attn(shp), .k = d.model.hidden, .full_base = 0, .full_len = full_nv * 128 },
+                .{ .name = "linear_attn.in_proj_qkv", .n = full_nk * 128 / shp.tp, .k = d.model.hidden, .full_base = 0, .full_len = full_nk * 128 },
+                .{ .name = "linear_attn.in_proj_qkv", .n = full_nk * 128 / shp.tp, .k = d.model.hidden, .full_base = full_nk * 128, .full_len = full_nk * 128 },
+                .{ .name = "linear_attn.in_proj_qkv", .n = full_nv * 128 / shp.tp, .k = d.model.hidden, .full_base = 2 * full_nk * 128, .full_len = full_nv * 128 },
+                .{ .name = "linear_attn.in_proj_z", .n = full_nv * 128 / shp.tp, .k = d.model.hidden, .full_base = 0, .full_len = full_nv * 128 },
             });
             // The pack keeps the GDN gate/decay projections at source precision;
             // each rank takes its v-head rows (the mlx path's ba_spans).
