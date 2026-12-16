@@ -366,6 +366,12 @@ pub const Runner = struct {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
                 try ops.hcReadout(d, a, r.weights[rk].mixer, off(a.h, h_off), a.dummy, a.dummy, 0, l_rows);
+                if (r.cur.pos == 0) {
+                    var probe: [64]u8 = undefined;
+                    try d.copy(&probe, off(a.mixed, h_off), 64);
+                    try d.sync();
+                    std.debug.print("head input row checksum: {x}\n", .{std.hash.XxHash64.hash(0, &probe)});
+                }
                 try ops.linearBf16(d, r.weights[rk].head, a.mixed, a.shard_logits, l_rows);
             }
             try r.syncAll();
