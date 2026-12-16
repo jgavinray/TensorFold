@@ -32,6 +32,9 @@ pub const Options = struct {
     mtp_drafts: u32 = 6,
     mtp_conf: f64 = -0.4,
     host_cache: bool = false,
+    /// XPU_KV8=1: int8 per-(token, head) K/V cache with a float scale side table;
+    /// halves the attention KV bytes. Off by default.
+    kv8: bool = false,
     /// XPU_HOST_CACHE_FAST=1: parallel double-buffered async DMA host-cache save/restore; off by default.
     host_cache_fast: bool = false,
     /// --drafter / XPU_DRAFTER: a DFlash2 drafter folder; it drafts instead of the MTP head (TP 1, 2 or 4).
@@ -85,7 +88,7 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         const cap_in = @max(@as(usize, o.busy_rows), @as(usize, o.solo_rows));
-        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.host_cache, o.ctrl_fast, o.tp_sp_hc);
+        const runner = try fwd.Runner.initTp(gpa, io, dir, o.context, o.tp, o.mtp and o.drafter == null, cap_in, o.host_cache, o.ctrl_fast, o.tp_sp_hc, o.kv8);
         try host_cache.configureFast(runner, o.host_cache_fast);
         if (o.drafter) |dd| runner.loadDrafter(dd, o.dflash2_tap_mixed, o.df2_shortlist, o.df2_tp_topk, o.df2_async) catch |err| {
             std.log.err("the DFlash2 drafter in {s} did not load: {s}", .{ dd, @errorName(err) });

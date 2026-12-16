@@ -56,7 +56,7 @@ fn prepare(r: *Runner, rk: usize, lw: *const LayerW, kc: *anyopaque, vc: *anyopa
     try d.launch(d.k.attn_prep, .{ .x = @intCast(rows), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
         a.proj, pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq,
         a.q,    kc,     vc,           a.iq,         ikc,          eps,
-        pw_i,   nq_i,   nkv_i,
+        pw_i,   nq_i,   nkv_i,        @as(i32, if (r.kv8) 1 else 0),
     });
 
     const pool_groups = (pos0 + rows) / index_ratio - pos0 / index_ratio;
@@ -101,7 +101,7 @@ fn attend(r: *Runner, rk: usize, kc: *anyopaque, vc: *anyopaque, pos: usize, row
     const ns_i: i32 = @intCast(ns);
 
     try d.launch(d.k.attn_sparse, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(sub) }, .{
-        q_s, kc, vc, index.ids, index.nkr, index.spr, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i,
+        q_s, kc, vc, index.ids, index.nkr, index.spr, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i, @as(i32, if (r.kv8) 1 else 0),
     });
     try d.launch(d.k.attn_merge, .{ .x = @intCast(shp.nq), .y = @intCast(sub) }, .{
         a.pm, a.pl, a.po, index.nkr, ao_s, ns_i, nq_i,

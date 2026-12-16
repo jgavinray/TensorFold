@@ -62,6 +62,7 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_CTX", .scope = .xpu, .kind = .positive, .min = 1, .max = 1048576, .forms = "a whole context length from 1 to 1048576 (admission is the engine's VRAM gate)" },
     .{ .name = "XPU_MTP", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (0 disables MTP drafting; default 1)" },
     .{ .name = "XPU_DEBUG_SYNC", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 syncs after every kernel launch; default 0)" },
+    .{ .name = "XPU_KV8", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 stores the attention K/V cache as int8 per (token, head) with a float scale; default 0)" },
     .{ .name = "XPU_MTP_DEPTH", .scope = .xpu, .kind = .u32, .min = 1, .max = 15, .forms = "a whole draft depth from 1 to 15 (default 6)" },
     .{ .name = "XPU_MTP_CONF", .scope = .xpu, .kind = .signed_real, .forms = "a finite cumulative log-probability cut (default -0.4)" },
     .{ .name = "XPU_DRAFTER", .scope = .xpu, .kind = .path, .forms = "a DFlash2 drafter folder without control characters (Flash Next drafts with it instead of MTP)" },

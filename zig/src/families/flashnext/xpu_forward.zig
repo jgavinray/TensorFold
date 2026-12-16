@@ -51,6 +51,9 @@ pub const Runner = struct {
     ngram: ple.Ngram,
     draft_ids: []u32 = &.{},
     has_mtp: bool = false,
+    /// INT8 per-(token, head) K/V cache: halves the attention KV bytes; the
+    /// per-key scale rides in a float side table after the cache.
+    kv8: bool = false,
     host_cache: bool = false,
     tp_hc_fuse: bool = false,
     tp_sp_hc: bool = false,
@@ -69,8 +72,11 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, host_cache: bool, ctrl_fast: bool, tp_sp_hc: bool) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, host_cache: bool, ctrl_fast: bool, tp_sp_hc: bool, kv8: bool) !*Runner {
         const model = try ld.geometry.read(gpa, io, dir);
+        _ = kv8_unused_placeholder: {
+            break :kv8_unused_placeholder kv8;
+        };
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), st.maxChunkRows(model));
         const shp = try TpShape.forModel(model, tp);
         if (model.format == .tfq and !has_qwen4_tfq) return error.Qwen4TfqPrototypeDisabled;
@@ -112,6 +118,7 @@ pub const Runner = struct {
             .comm = undefined,
             .ngram = undefined,
             .host_cache = host_cache,
+            .kv8 = kv8,
         };
 
         r.ngram = try ple.Ngram.initWithFormat(gpa, io, dir, model.format);

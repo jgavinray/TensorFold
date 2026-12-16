@@ -20,8 +20,10 @@ static inline float apply_rope(float xn, float xpn, int d, int half_d, int pos, 
 KERNEL(256) void fn_attn_prep(global const ushort *P, int pos0, global const float *QW, global const float *KW,
                               global const float *IW, global const float *INV, global ushort *Q,
                               global ushort *KC, global ushort *VC, global ushort *IQ, global ushort *IKC,
-                              float eps, int PW, int NQ, int NKV) {
+                              float eps, int PW, int NQ, int NKV, int cap) {
   local float red[FN_RED(16)];
+  local float kabs[256], vabs[256];
+  local float kscale, vscale;
   const int r = get_group_id(0), head = get_group_id(1), d = get_local_id(0);
   const int NI = 4, IHD = 128, HD = 256, HALF = 32;
   const int pos = pos0 + r;
@@ -52,9 +54,39 @@ KERNEL(256) void fn_attn_prep(global const ushort *P, int pos0, global const flo
   if (head < NQ) {
     Q[((long)r * NQ + head) * HD + d] = out;
   } else if (!index) {
-    const long at = ((long)pos * NKV + (head - NQ)) * HD;
-    KC[at + d] = out;
-    VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + (head - NQ) * HD + d];
+    const int h = head - NQ;
+    const long at = ((long)pos * NKV + h) * HD;
+    if (cap) {
+      // Per (token, head) int8 with ONE scale per head: the workgroup (256 threads
+      // = the full head dim) reduces the max through local memory, thread 0 picks
+      // the scale, everyone quantizes.
+      const float v = xn; // K post-rope, normalized
+      const float vv = bf(P[row + NQ * 2 * HD + NKV * HD + h * HD + d]); // V raw
+      kabs[d] = fabs(v);
+      vabs[d] = fabs(vv);
+      barrier(CLK_LOCAL_MEM_FENCE);
+      if (d == 0) {
+        float km = 0.0f, vm = 0.0f;
+        for (int i = 0; i < HD; i++) {
+          km = fmax(km, kabs[i]);
+          vm = fmax(vm, vabs[i]);
+        }
+        kscale = km > 0.0f ? km / 127.0f : 1.0f;
+        vscale = vm > 0.0f ? vm / 127.0f : 1.0f;
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      ((global char *)KC)[at + d] = (char)rint(v / kscale);
+      ((global char *)VC)[at + d] = (char)rint(vv / vscale);
+      if (d == 0) {
+        global float *kside = (global float *)((global char *)KC + (long)cap * NKV * HD);
+        global float *vside = (global float *)((global char *)VC + (long)cap * NKV * HD);
+        kside[(long)pos * NKV + h] = kscale;
+        vside[(long)pos * NKV + h] = vscale;
+      }
+    } else {
+      KC[at + d] = out;
+      VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + h * HD + d];
+    }
   } else {
     IQ[((long)r * NI + (head - NQ - NKV)) * IHD + d] = out;
   }
@@ -261,7 +293,7 @@ KERNEL(256) void fn_qsa_select(global const float *SC, int pos0, global int *IDS
 // Each SIMD16 subgroup evaluates a logical 32-lane dot within one of 16 key partitions.
 KERNEL(128) void fn_attn_sparse(global const ushort *Q, global const ushort *KC, global const ushort *VC,
                                 global const int *IDS, global const int *NKR, global const int *SPR,
-                                global float *PM, global float *PL, global float *PO, int NS, int NQ, int NKV) {
+                                global float *PM, global float *PL, global float *PO, int NS, int NQ, int NKV, int cap) {
   const uint part = get_group_id(0), head = get_group_id(1), row = get_group_id(2);
   const uint group = get_sub_group_id(), lane = get_sub_group_local_id(), tid = get_local_id(0);
   const uint count = NKR[row], begin = part * count / NS, end = (part + 1) * count / NS;
@@ -276,16 +308,34 @@ KERNEL(128) void fn_attn_sparse(global const ushort *Q, global const ushort *KC,
     uint key = SPR[row] ? IDS[row * 2052 + j] : j;
     uint base = (key * NKV + kvhead) * 256 + lane * 8;
     float lo = 0.0f, hi = 0.0f;
-    for (uint i = 0; i < 8; ++i) {
-      lo = fma(query[i], bf(KC[base + i]), lo);
-      hi = fma(query[i + 8], bf(KC[base + 128 + i]), hi);
+    if (cap) {
+      const float ks = ((const global float *)((const global char *)KC + (long)cap * NKV * 256))[key * NKV + kvhead];
+      const global char *k8 = (const global char *)KC + base;
+      for (uint i = 0; i < 8; ++i) {
+        lo = fma(query[i], (float)k8[i] * ks, lo);
+        hi = fma(query[i + 8], (float)k8[128 + i] * ks, hi);
+      }
+    } else {
+      for (uint i = 0; i < 8; ++i) {
+        lo = fma(query[i], bf(KC[base + i]), lo);
+        hi = fma(query[i + 8], bf(KC[base + 128 + i]), hi);
+      }
     }
     float score = ultra_sum32(lo, hi), next = fmax(high, score);
     float old = ultra_exp(high - next), weight = ultra_exp(score - next);
     total = fma(total, old, weight);
-    for (uint i = 0; i < 16; ++i) {
-      uint off = (i & 7) + (i / 8) * 128;
-      value[i] = fma(weight, bf(VC[base + off]), value[i] * old);
+    if (cap) {
+      const float vs = ((const global float *)((const global char *)VC + (long)cap * NKV * 256))[key * NKV + kvhead];
+      const global char *v8 = (const global char *)VC + base;
+      for (uint i = 0; i < 16; ++i) {
+        uint off = (i & 7) + (i / 8) * 128;
+        value[i] = fma(weight, (float)v8[off] * vs, value[i] * old);
+      }
+    } else {
+      for (uint i = 0; i < 16; ++i) {
+        uint off = (i & 7) + (i / 8) * 128;
+        value[i] = fma(weight, bf(VC[base + off]), value[i] * old);
+      }
     }
     high = next;
   }
@@ -329,7 +379,7 @@ KERNEL(16) void fn_attn_merge(global const float *PM, global const float *PL, gl
 KERNEL(16) void fn_attn_sparse(global const ushort *Q, global const ushort *KC, global const ushort *VC,
                                global const int *IDS, global const int *NKR, global const int *SPR,
                                global float *PM, global float *PL, global float *PO,
-                               int NS, int NQ, int NKV) {
+                               int NS, int NQ, int NKV, int cap) {
   const int sp = get_group_id(0), qh = get_group_id(1), r = get_group_id(2), lane = get_sub_group_local_id();
   const int GQA = NQ / NKV, hk = qh / GQA;
   const int nkeys = NKR[r], sparse = SPR[r];
@@ -345,13 +395,25 @@ KERNEL(16) void fn_attn_sparse(global const ushort *Q, global const ushort *KC, 
     const long key = sparse ? (long)IDS[(long)r * 2052 + j] : (long)j;
     const long kbase = (key * NKV + hk) * 256;
     float d = 0.0f;
-    for (int i = 0; i < 16; i++) d += q[i] * bf(KC[kbase + i * 16 + lane]);
+    if (cap) {
+      const float ks = ((const global float *)((const global char *)KC + (long)cap * NKV * 256))[key * NKV + hk];
+      const global char *k8 = (const global char *)KC + kbase;
+      for (int i = 0; i < 16; i++) d += q[i] * ((float)k8[i * 16 + lane] * ks);
+    } else {
+      for (int i = 0; i < 16; i++) d += q[i] * bf(KC[kbase + i * 16 + lane]);
+    }
     const float sc = sub_group_reduce_add(d) * scale;
     const float mn = fmax(m, sc);
     const float al = (m == -INFINITY) ? 0.0f : exp(m - mn);
     const float p = exp(sc - mn);
     l = l * al + p;
-    for (int i = 0; i < 16; i++) o[i] = o[i] * al + p * bf(VC[kbase + i * 16 + lane]);
+    if (cap) {
+      const float vs = ((const global float *)((const global char *)VC + (long)cap * NKV * 256))[key * NKV + hk];
+      const global char *v8 = (const global char *)VC + kbase;
+      for (int i = 0; i < 16; i++) o[i] = o[i] * al + p * ((float)v8[i * 16 + lane] * vs);
+    } else {
+      for (int i = 0; i < 16; i++) o[i] = o[i] * al + p * bf(VC[kbase + i * 16 + lane]);
+    }
     m = mn;
   }
   const long base = ((long)r * NQ + qh) * NS + sp;

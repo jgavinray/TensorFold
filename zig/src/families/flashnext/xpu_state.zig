@@ -245,7 +245,7 @@ pub fn seqBytesPerRank(r: *const Runner, cap: usize) usize {
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     const sproj_b = max_verify_rows * r.shp.gdn_pw * 2;
-    const kv_b = cap * r.shp.nkv * head_dim * 2;
+    const kv_b: usize = if (r.kv8) cap * r.shp.nkv * head_dim + cap * r.shp.nkv * 4 else cap * r.shp.nkv * head_dim * 2;
     const ik_b = cap * index_dim * 2;
     const pl_b = ((cap + index_ratio - 1) / index_ratio) * index_dim * 2;
     const attn_total = r.shp.model.attention() + @as(usize, @intFromBool(r.has_mtp));
@@ -262,7 +262,11 @@ pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
     const st_b = r.shp.nv * 128 * 128 * 4;
     const sproj_b = max_verify_rows * r.shp.gdn_pw * 2;
-    const kv_b = cap * r.shp.nkv * head_dim * 2;
+    // INT8 KV: [cap, nkv, 256] int8 bytes + a [cap, nkv] f32 scale table per layer
+    // (the reader kernels find the side table right after the cache bytes).
+    const kv_bytes: usize = if (r.kv8) cap * r.shp.nkv * head_dim else cap * r.shp.nkv * head_dim * 2;
+    const kv_side: usize = if (r.kv8) cap * r.shp.nkv * 4 else 0;
+    const kv_alloc = kv_bytes + kv_side;
     const ik_b = cap * index_dim * 2;
     const pl_b = @max(((cap + index_ratio - 1) / index_ratio) * index_dim * 2, 64);
     for (0..r.tp) |rk| {
@@ -275,16 +279,16 @@ pub fn initSeqValue(r: *Runner, cap: usize) !Seq {
             rs.tmp_state[li] = try d.allocZero(st_b);
         }
         for (0..r.shp.model.attention()) |ai| {
-            rs.kc[ai] = try d.allocZero(kv_b);
-            rs.vc[ai] = try d.allocZero(kv_b);
+            rs.kc[ai] = try d.allocZero(kv_alloc);
+            rs.vc[ai] = try d.allocZero(kv_alloc);
             rs.ikc[ai] = try d.allocZero(ik_b);
             rs.pooled[ai] = try d.allocZero(pl_b);
         }
         rs.ple_tail = try d.allocZero(ple_tail_n * r.shp.model.wide() * 2);
         rs.saved_ple_nrow = try d.allocZero(max_verify_rows * r.shp.model.wide() * 2);
         if (r.has_mtp) {
-            rs.mtp_kc = try d.allocZero(kv_b);
-            rs.mtp_vc = try d.allocZero(kv_b);
+            rs.mtp_kc = try d.allocZero(kv_alloc);
+            rs.mtp_vc = try d.allocZero(kv_alloc);
             rs.mtp_ikc = try d.allocZero(ik_b);
             rs.mtp_pooled = try d.allocZero(pl_b);
         }

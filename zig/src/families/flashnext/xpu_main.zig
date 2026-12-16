@@ -38,6 +38,7 @@ pub fn main(init: std.process.Init) !void {
     const gdn_chunk: bool = try env.read(bool, "XPU_GDN_CHUNK", false);
     const tp_sp_hc: bool = try env.read(bool, "XPU_TP_SP_HC", false);
     const ple_async: bool = try env.read(bool, "XPU_PLE_ASYNC", false);
+    const kv8: bool = try env.read(bool, "XPU_KV8", false);
 
     var bench_lens: std.ArrayList(usize) = .empty;
     defer bench_lens.deinit(gpa);
@@ -79,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
         .gdn_chunk = gdn_chunk,
         .tp_sp_hc = tp_sp_hc,
         .ple_async = ple_async,
+        .kv8 = kv8,
     });
     defer e.deinit();
     if (env.read(bool, "XPU_DEBUG_SYNC", false) catch false) e.setDebugSync();
