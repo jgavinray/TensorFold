@@ -359,8 +359,9 @@ pub const Runner = struct {
                     }
                     try d.sync();
                     try d.copy(d.staging.ptr, a.h, 64);
+                    try d.copy(d.staging.ptr + 64, a.branch, 64);
                     try d.sync();
-                    std.debug.print("TP2 l={d} rk={d} h0={x:0>16}\n", .{ l, rk, std.hash.XxHash64.hash(0, d.staging[0..64]) });
+                    std.debug.print("TP2 l={d} rk={d} h0={x:0>16} br0={x:0>16}\n", .{ l, rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]) });
                 };
             }
             for (0..r.tp) |rk| {
