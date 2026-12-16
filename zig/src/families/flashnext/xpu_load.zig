@@ -913,11 +913,18 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
 
         for (devs, 0..) |*d, rk| {
             const sl = shp.draftSlice(rk, draft_ids.len);
+            var mb: [128]u8 = undefined;
             out[rk].mtp = .{
                 .norm_e = try d.upload(std.mem.sliceAsBytes(ne)),
                 .norm_h = try d.upload(std.mem.sliceAsBytes(nh)),
-                .fc_e = try uploadFull(gpa, pool, d, &store, "language_model.mtp.fc_embedding", model.hidden, model.hidden),
-                .fc_h = try uploadFull(gpa, pool, d, &store, "language_model.mtp.fc_hidden", model.hidden, model.hidden),
+                .fc_e = if (model.format == .exl3)
+                    try uploadFullExl3HostDequant(gpa, d, &store, try std.fmt.bufPrint(&mb, "language_model.mtp.fc_embedding", .{}), model.hidden, model.hidden)
+                else
+                    try uploadFull(gpa, pool, d, &store, "language_model.mtp.fc_embedding", model.hidden, model.hidden),
+                .fc_h = if (model.format == .exl3)
+                    try uploadFullExl3HostDequant(gpa, d, &store, try std.fmt.bufPrint(&mb, "language_model.mtp.fc_hidden", .{}), model.hidden, model.hidden)
+                else
+                    try uploadFull(gpa, pool, d, &store, "language_model.mtp.fc_hidden", model.hidden, model.hidden),
                 .layer = try loadLayerRank(gpa, pool, d, &store, "language_model.mtp.layers.0", false, false, shp, rk),
                 .mixer = try loadHcW(gpa, pool, d, &store, "language_model.mtp.hyper_connection_mixer", false),
                 .draft = try uploadDraftSliceQ4(gpa, pool, d, &store, draft_ids[sl.lo .. sl.lo + sl.len]),
@@ -929,6 +936,45 @@ pub fn loadAllRanks(gpa: std.mem.Allocator, io: std.Io, pool: ?*host_pool.Pool, 
     }
 
     for (devs) |*d| d.dropStaging();
+}
+
+/// EXL3 trellis group -> dense Projection: host-dequantize the group once at load
+/// (fc/draft sizes are small), transpose to [n][k] rows, pack tiles, upload dense.
+pub fn uploadFullExl3HostDequant(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []const u8, n: usize, k: usize) !Projection {
+    var tb: [288]u8 = undefined;
+    const tr = try store.hold(try std.fmt.bufPrint(&tb, "{s}.trellis", .{prefix}));
+    const suh = try store.hold(try std.fmt.bufPrint(&tb, "{s}.suh", .{prefix}));
+    const svh = try store.hold(try std.fmt.bufPrint(&tb, "{s}.svh", .{prefix}));
+    if (tr.dtype != .i16 or tr.rank < 3) return error.UnexpectedTensor;
+    const words: u16 = @intCast(tr.shape[tr.rank - 1]);
+    const halves: u16 = @intCast(words / 8);
+    const tiles_k = k / 16;
+    const tiles_n = n / 16;
+    if (tr.shape[0] != tiles_k or tr.shape[1] != tiles_n) return error.UnexpectedTensor;
+    const tr_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr.bytes));
+    const suh_f16 = try gpa.alloc(f16, k);
+    defer gpa.free(suh_f16);
+    const svh_f16 = try gpa.alloc(f16, n);
+    defer gpa.free(svh_f16);
+    for (suh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, suh.bytes[i * 2 ..][0..2], .little));
+    for (svh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, svh.bytes[i * 2 ..][0..2], .little));
+    const out_f64 = try gpa.alloc(f64, k * n);
+    defer gpa.free(out_f64);
+    const scratch = try gpa.alloc(f64, 2 * k * n);
+    defer gpa.free(scratch);
+    const w: core.exl3_format.Width = .{ .halves = halves };
+    core.exl3_format.dequantize(w, .mul1, tr_i16, tiles_k, tiles_n, suh_f16, svh_f16, out_f64, scratch);
+    // out is [k][n] (W transposed); the engine wants [n][k] rows of bf16.
+    const rows = try gpa.alloc(u8, n * k * 2);
+    defer gpa.free(rows);
+    for (0..n) |col| {
+        for (0..k) |row| {
+            const v: f32 = @floatCast(out_f64[@as(usize, row) * n + col]);
+            const bits: u32 = @bitCast(v);
+            std.mem.writeInt(u16, rows[(col * k + row) * 2 ..][0..2], @intCast((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16), .little);
+        }
+    }
+    return weights.dense(gpa, d, rows, n, k);
 }
 
 fn full_qk_attn(shp: TpShape) usize {
