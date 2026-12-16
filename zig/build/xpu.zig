@@ -226,6 +226,10 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         fn_runner.addImport("device_id", device_id_mod);
         const fn_exe = b.addExecutable(.{ .name = "xpu-flashnext", .root_module = fn_runner });
         b.step("xpu-flashnext", "Build the Qwen3.8 Flash Next XPU TP={1,2,4} forward & MTP runner").dependOn(&b.addInstallArtifact(fn_exe, .{}).step);
+        const oracle = b.createModule(.{ .root_source_file = b.path("zig/xpu_exl3_oracle.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "ze", .module = ze_mod }, .{ .name = "core", .module = runner_core }, .{ .name = "device_id", .module = device_id_mod }, .{ .name = "image", .module = embedded_fn } } });
+        oracle.addAnonymousImport("exl3_qwen4_tile", .{ .root_source_file = b.path("zig/tests/fixtures/exl3_qwen4_tile.bin") });
+        const oracle_exe = b.addExecutable(.{ .name = "tf-xpu-exl3-oracle", .root_module = oracle });
+        b.step("xpu-exl3-oracle", "The EXL3 decode GEMV against the fp64 oracle on one real 4.0 bpw tile").dependOn(&b.addInstallArtifact(oracle_exe, .{}).step);
     }
     // device tests: a skip message and exit 0 without a Level Zero device or a model (`xpu-tests` is Nemotron's, -Dxpu)
     const tests_step = b.step("xpu-qwen27-tests", "Build the 27B XPU device tests (means, seam, close and tf-xpu-qwen27-tail-test)");
@@ -573,7 +577,7 @@ pub fn hostTests(b: *std.Build, step: *std.Build.Step) void {
     var fn_imports = fn_host.import_table.iterator();
     while (fn_imports.next()) |entry| fn_runner_host.addImport(entry.key_ptr.*, entry.value_ptr.*);
     const fn_compile = b.addExecutable(.{ .name = "xpu-flashnext-host", .root_module = fn_runner_host });
-    b.step("compile-flashnext-xpu-host", "Compile the Flash Next XPU runner and DFlash2 load/propose path without kernel images or devices").dependOn(&fn_compile.step);
+b.step("compile-flashnext-xpu-host", "Compile the Flash Next XPU runner and DFlash2 load/propose path without kernel images or devices").dependOn(&fn_compile.step);
     @import("xpu_cache_host.zig").tests(b, step, fn_host);
     const fn_tests = b.addRunArtifact(b.addTest(.{ .root_module = fn_host }));
     // the Flash Next geometry gate's own tests (xpu_shape.zig): the official Qwen4 FP8 config and its refusals
