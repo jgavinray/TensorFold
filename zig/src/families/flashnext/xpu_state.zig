@@ -364,6 +364,58 @@ pub fn bind(r: *Runner, s: *Seq) void {
     r.cur = s;
 }
 
+/// Checksum every per-rank sequence-state buffer through the d2h staging path.
+/// XPU_STATE_DIFF=1 prints one line per buffer so a cross-cycle diff names the
+/// unrestored buffer.
+pub fn stateDigest(r: *Runner, s: *Seq, tag: []const u8) !void {
+    const on = @import("sys").environment.read(bool, "XPU_STATE_DIFF", false) catch false;
+    if (!on) return;
+    const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
+    const st_b = r.shp.nv * 128 * 128 * 4;
+    const wide = r.shp.model.wide();
+    const d0 = &r.devs[0];
+    if (d0.staging.len == 0) {
+        const cap: usize = 8 << 20;
+        d0.staging = @as([*]u8, @ptrCast(try d0.g.hostAlloc(cap)))[0..cap];
+    }
+    const H = struct {
+        fn buf(d: *Dev, ptr: *anyopaque, bytes: usize, out: *std.hash.XxHash64) !void {
+            const n = @min(d.staging.len, bytes);
+            try d.sync();
+            try d.copy(d.staging.ptr, ptr, n);
+            try d.sync();
+            out.*.update(d.staging[0..n]);
+        }
+    };
+    for (0..r.tp) |rk| {
+        const d = &r.devs[rk];
+        const rs = &s.ranks[rk];
+        for (0..r.shp.model.linear()) |li| {
+            var h1 = std.hash.XxHash64.init(0);
+            try H.buf(d, rs.conv[li], conv_b, &h1);
+            std.debug.print("STATE {s} rk{d} conv[{d}] {x:0>16}\n", .{ tag, rk, li, h1.final() });
+            var h2 = std.hash.XxHash64.init(0);
+            try H.buf(d, rs.state[li], st_b, &h2);
+            std.debug.print("STATE {s} rk{d} state[{d}] {x:0>16}\n", .{ tag, rk, li, h2.final() });
+        }
+        for (0..r.shp.model.attention()) |ai| {
+            const kv_bytes: usize = @min(s.cap, 4096) * r.shp.nkv * head_dim * (if (r.kv8) @as(usize, 1) else 2) + @min(s.cap, 4096) * r.shp.nkv * 4;
+            var hk = std.hash.XxHash64.init(0);
+            try H.buf(d, rs.kc[ai], kv_bytes, &hk);
+            std.debug.print("STATE {s} rk{d} kc[{d}] {x:0>16}\n", .{ tag, rk, ai, hk.final() });
+            var hv = std.hash.XxHash64.init(0);
+            try H.buf(d, rs.vc[ai], kv_bytes, &hv);
+            std.debug.print("STATE {s} rk{d} vc[{d}] {x:0>16}\n", .{ tag, rk, ai, hv.final() });
+        }
+        var hp = std.hash.XxHash64.init(0);
+        try H.buf(d, rs.ple_tail, ple_tail_n * wide * 2, &hp);
+        std.debug.print("STATE {s} rk{d} ple_tail {x:0>16}\n", .{ tag, rk, hp.final() });
+        var hl = std.hash.XxHash64.init(0);
+        try H.buf(d, rs.last_streams, wide * 2, &hl);
+        std.debug.print("STATE {s} rk{d} last_streams {x:0>16}\n", .{ tag, rk, hl.final() });
+    }
+}
+
 pub fn resetSeq(r: *Runner, s: *Seq) !void {
     try r.syncAll();
     const conv_b = (gdn_taps - 1) * r.shp.gdn_conv * 2;
@@ -398,6 +450,51 @@ pub fn resetSeq(r: *Runner, s: *Seq) !void {
     s.history = .{ r.eos, r.eos };
     s.win_open = false;
     s.win_rows = 0;
+    // The sparse-attention partials (pm/pl/po) are read before fully written in
+    // some merge paths; a fresh cycle must start them clean. XPU_ZERO_QSAP=0 to
+    // skip (debug only).
+    if (@import("sys").environment.read(bool, "XPU_ZERO_QSAP", true) catch true) {
+        const d = &r.devs[0];
+        try d.zeroBuf(r.acts[0].pm, r.chunk_cap * 8 * 65 * 4 * 2);
+    }
+    // The rank-0 phase arena holds prefill scratch; a fresh cycle must not read
+    // anything left from the previous one. Per-group gates bisect the reader:
+    // XPU_ZERO_PLE / XPU_ZERO_GDN / XPU_ZERO_QSA / XPU_ZERO_MOE (0..3).
+    {
+        const d = &r.devs[0];
+        const arena = r.acts[0].phase_arena;
+        const nb_max = @max((r.max_len + index_ratio - 1) / index_ratio, 64);
+        const lay = arena_mod.Layout.compute(r.shp, r.chunk_cap, nb_max, ld.streams * r.chunk_cap);
+        var off: usize = 0;
+        const gates = [4]struct { env: [:0]const u8, bytes: usize }{
+            .{ .env = "XPU_ZERO_PLE", .bytes = lay.ple_bytes },
+            .{ .env = "XPU_ZERO_GDN", .bytes = lay.gdn_bytes },
+            .{ .env = "XPU_ZERO_QSA", .bytes = lay.qsa_bytes },
+            .{ .env = "XPU_ZERO_MOE", .bytes = lay.moe_bytes },
+        };
+        for (gates) |g| {
+            if (@import("sys").environment.read(bool, g.env, false) catch false)
+                try d.zeroBuf(@ptrFromInt(@intFromPtr(arena.ptr) + off), g.bytes);
+            off += g.bytes;
+        }
+        // Fine-grained: the small index/router buffers inside the QSA and MoE groups.
+        const sm_gates = [9]struct { env: [:0]const u8, ptr: *anyopaque, bytes: usize }{
+            .{ .env = "XPU_ZERO_SC", .ptr = r.acts[0].qsa_sc, .bytes = r.chunk_cap * 64 * 4 },
+            .{ .env = "XPU_ZERO_IDS", .ptr = r.acts[0].qsa_ids, .bytes = 16 * 2052 * 4 },
+            .{ .env = "XPU_ZERO_PMHEAD", .ptr = r.acts[0].pm, .bytes = 16 * 8 * 65 * 4 },
+            .{ .env = "XPU_ZERO_PMFULL", .ptr = r.acts[0].pm, .bytes = r.chunk_cap * 8 * 65 * 4 },
+            .{ .env = "XPU_ZERO_PLFULL", .ptr = r.acts[0].pl, .bytes = r.chunk_cap * 8 * 65 * 4 },
+            .{ .env = "XPU_ZERO_POHEAD", .ptr = r.acts[0].po, .bytes = 8 << 20 },
+            .{ .env = "XPU_ZERO_NKR", .ptr = r.acts[0].qsa_nkr, .bytes = r.chunk_cap * 8 },
+            .{ .env = "XPU_ZERO_QSASM", .ptr = r.acts[0].qsa_sc, .bytes = r.chunk_cap * 64 * 4 + r.chunk_cap * 2052 * 4 + r.chunk_cap * 8 },
+            .{ .env = "XPU_ZERO_MOESM", .ptr = r.acts[0].router_l, .bytes = r.chunk_cap * 514 * 4 + r.chunk_cap * 11 * 4 + r.chunk_cap * 10 * 4 + r.chunk_cap * 11 * 4 },
+        };
+        for (sm_gates) |g| {
+            if (@import("sys").environment.read(bool, g.env, false) catch false)
+                try d.zeroBuf(g.ptr, g.bytes);
+        }
+    }
+    try stateDigest(r, s, "post-reset");
 }
 
 // Prompt Cache Snapshots

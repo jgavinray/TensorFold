@@ -231,6 +231,10 @@ KERNEL(256) void fn_qsa_topk512_select(global const float *restrict SC, int pos0
   const int end = pos0 + r + 1;
   const int comp = end / 4;
   if (comp <= QSA_TOP) {
+    // Identity selection (see fn_qsa_select): without it the sparse kernel
+    // reads stale IDS rows left by the previous sequence.
+    global int *out = IDS + (long)r * QSA_IDW;
+    for (int b = lid; b < end; b += 256) out[b] = b;
     if (lid == 0) {
       NKR[r] = end;
       SPR[r] = 0;

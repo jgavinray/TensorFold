@@ -185,6 +185,11 @@ KERNEL(256) void fn_qsa_select(global const float *SC, int pos0, global int *IDS
   const int end = pos0 + r + 1;
   const int complete = end / RATIO;
   if (complete <= TOP) {
+    // Identity selection: every token attends. Without this the sparse kernel
+    // would read whatever the previous sequence left in IDS for this row - the
+    // cross-cycle stale-state leak.
+    global int *out = IDS + (long)r * IDW;
+    for (int b = t; b < end; b += 256) out[b] = b;
     if (t == 0) {
       NKR[r] = end;
       SPR[r] = 0;
