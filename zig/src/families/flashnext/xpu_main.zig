@@ -346,7 +346,9 @@ fn sweepChunks(e: *Engine, prompt_len: usize, steps: usize) !void {
     defer gpa.free(got);
     const cap = e.solo_rows;
     var n: usize = 0;
-    for ([_]u32{ 2048, 1024, 512, 256, 256, 512, 1024, 2048 }) |chunk| {
+    const env = @import("sys").environment;
+    const first_chunk: u32 = if (env.read(u32, "XPU_SWEEP_FIRST", 2048) catch 2048 == 1024) 1024 else 2048;
+    for ([_]u32{ first_chunk, 1024, 512, 256, 256, 512, 1024, 2048 }) |chunk| {
         if (chunk > cap) continue;
         e.solo_rows = chunk;
         try e.reset();

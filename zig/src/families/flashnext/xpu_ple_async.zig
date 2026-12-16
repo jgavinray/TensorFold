@@ -277,6 +277,10 @@ pub fn finishChunk(r: anytype, s: anytype, ple_slot: ?Match, ids: []const u32, p
         };
     } else {
         if (r.ple_async) |pa| pa.discardPending();
+        // The previous chunk's copy may still be reading host_ple on the device;
+        // sync before the CPU gather overwrites it (a race here corrupts the PLE
+        // rows and shows up as nondeterministic logits from the second chunk on).
+        try r.syncAll();
         try r.ngram.rows(&s.history, ids, r.host_ple[0 .. rows * ple_dims]);
         for (0..r.tp) |rk| {
             try r.devs[rk].copy(r.acts[rk].ple_emb, r.host_ple.ptr, rows * ple_dims * 2);
