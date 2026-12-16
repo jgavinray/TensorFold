@@ -48,6 +48,12 @@ From `Mia-AiLab/Qwen4-35B-A3B-EXL3-v2-24GB`:
   `exl3_checkpoint.zig` sidecarMetadata admits K4/K8 only.
 - Vision tower ships at source precision (0.83 GiB) — skip, as the Oct loader did.
 
+## Session 11 status (the NaN hunt: suh NaN entries + the f32 yscale split)
+- The out_proj rank-slice is host-proven EXACT (XPU_OUTPROJ_AB: 46294 elements, 0 mismatches) AND the device chain is proven EXACT for its config (the extended oracle: bf16 AND f32 yscale, 0 off, worst rel 0.000000, k=2048 n=2048 halves=10).
+- The engine's suh view for the out slot carries 2 NaN f16 entries (both ranks, identical views); the pack's z/out_proj suh arrays hold NaN bit patterns and 65k f16 magnitudes per the file scan.
+- The engine's NaN: the out slot's yf is NaN at TP=2 while the SAME fixture passes the oracle. The unexplained split: the f32 yscale FAILS the oracle check on the HEAD config (halves=12, N=128) while passing on the out_proj config (halves=10, N=2048) - the f32 yscale kernel's behavior depends on the config; the head slot uses the bf16 yscale (unaffected), so the engine's out-slot NaN points at the f32 yscale or its launch args at TP=2 (pitch/NT/staging) - the oracle-vs-engine delta is now down to the launch context.
+- Tooling added: XPU_SLOT_DUMP (per-launch xt/yf checksums), XPU_DUMP_GOUT, gather/ktile checksums, the suh NaN scan.
+
 ## Session 10 status (TP=2 loader complete; runtime reduce suspect pinned)
 - TP=2 loader: per-component GDN qkv sub-parts (q|k|v full bases), rank-sliced in_proj_a/b, flexible suh/svh handling, head per rank, trellis n-tile axis slicing (tr is [k/16][n/16][words]). Both ranks load all layers (10.9 GiB/rank). TP=1 green (fallback path unchanged; smoke tokens identical).
 - TP=2 runtime: forwardPass completes; layer trace (XPU_TP2_TRACE) shows a.h row 0 IDENTICAL across all layers on both ranks (2e54fae2...) while TP=1 drifts normally - the layer contributions never reach a.h. All writers (attn/GDN out via outputPartialsSlot f32, moe combine_pair) route f32 into the comm send bufs per code; the remaining suspect is the comm step/ring-slot pairing between the writers' currentSendBuf and allReduceF32's internal step (an extra currentSendBuf call anywhere in the exl3 dispatch desyncs the ring). Next: audit every currentSendBuf call site in the exl3 path against the mlx call order.
