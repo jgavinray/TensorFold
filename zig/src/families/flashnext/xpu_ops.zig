@@ -128,6 +128,23 @@ pub fn outputPartialsSlot(r: *Runner, rk: usize, q: ld.ColumnProjection, slot: ?
     if (slot) |sl| {
         if (q.first.n == 0 and q.first.w == null) {
             _ = try @import("xpu_forward_exl3.zig").slotInto(d, sl, x, out, rows, sl.nt, true);
+            if (@import("sys").environment.read(bool, "XPU_TP2_TRACE", false) catch false) {
+                if (r.cur.pos == 0 and rows <= 2) {
+                    if (d.staging.len == 0) {
+                        const cap: usize = 8 << 20;
+                        d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                    }
+                    try d.sync();
+                    // The first part's yf head: NaN here means xform/decode; clean
+                    // here means the yscale/svh.
+                    const p0 = sl.parts[0];
+                    const yf_bytes = @min(d.staging.len, @as(usize, p0.n) * 4);
+                    try d.copy(d.staging.ptr, p0.yf.?, yf_bytes);
+                    try d.sync();
+                    const f0: f32 = @bitCast(std.mem.readInt(u32, d.staging[0..4], .little));
+                    std.debug.print("OUTSLOT yf0 f={d:.4} digest={x:0>16}\n", .{ f0, std.hash.XxHash64.hash(0, d.staging[0..yf_bytes]) });
+                }
+            }
             return;
         }
     }

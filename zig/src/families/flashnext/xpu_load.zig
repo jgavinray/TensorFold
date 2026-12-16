@@ -423,6 +423,58 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
             if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
                 std.debug.print("EXL3 ktile {s}: shape={d}x{d}x{d} k={d} n={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], k, n });
             }
+            if (rk == 0 and std.mem.indexOf(u8, prefix, "layers.0.linear_attn.out_proj") != null and @import("sys").environment.read(bool, "XPU_OUTPROJ_AB", false) catch false) {
+                const words_ab = tr.shape[2];
+                const halves_ab: u16 = @intCast(words_ab / 8);
+                const k_full = k * tp;
+                const tr_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr.bytes));
+                const suh_f16 = try gpa.alloc(f16, k_full);
+                defer gpa.free(suh_f16);
+                for (suh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, suh.bytes[i * 2 ..][0..2], .little));
+                const svh_f16 = try gpa.alloc(f16, n);
+                defer gpa.free(svh_f16);
+                for (svh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, svh.bytes[i * 2 ..][0..2], .little));
+                const w_ab: core.exl3_format.Width = .{ .halves = halves_ab };
+                const out_full = try gpa.alloc(f64, k_full * n);
+                defer gpa.free(out_full);
+                const scratch_full = try gpa.alloc(f64, 2 * k_full * n);
+                defer gpa.free(scratch_full);
+                core.exl3_format.dequantize(w_ab, .mul1, tr_i16, k_full / 16, n / 16, suh_f16, svh_f16, out_full, scratch_full);
+                const k_tiles_ab = k / 16;
+                const row_bytes_ab = words_ab * 2;
+                const tr_slice_bytes = try gpa.alloc(u8, k_tiles_ab * (n / 16) * row_bytes_ab);
+                defer gpa.free(tr_slice_bytes);
+                const src_stride_ab = (n / 16) * row_bytes_ab;
+                for (0..k_tiles_ab) |kt| {
+                    const src = tr.bytes[kt * src_stride_ab ..][0 .. (n / 16) * row_bytes_ab];
+                    @memcpy(tr_slice_bytes[kt * (n / 16) * row_bytes_ab ..][0 .. (n / 16) * row_bytes_ab], src);
+                }
+                const suh_slice = try gpa.alloc(f16, k);
+                defer gpa.free(suh_slice);
+                for (0..k) |i| suh_slice[i] = suh_f16[i];
+                const tr_slice_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr_slice_bytes));
+                const out_slice = try gpa.alloc(f64, k * n);
+                defer gpa.free(out_slice);
+                const scratch_slice = try gpa.alloc(f64, 2 * k * n);
+                defer gpa.free(scratch_slice);
+                core.exl3_format.dequantize(w_ab, .mul1, tr_slice_i16, k_tiles_ab, n / 16, suh_slice, svh_f16, out_slice, scratch_slice);
+                var worst: f64 = 0;
+                var mismatches: usize = 0;
+                var checked: usize = 0;
+                for (0..k) |r| {
+                    if (r % 7 != 0) continue;
+                    for (0..n) |c| {
+                        if (c % 13 != 0) continue;
+                        checked += 1;
+                        const va = out_slice[@as(usize, r) * n + c];
+                        const vb = out_full[@as(usize, r) * n + c];
+                        const dv = @abs(va - vb);
+                        if (dv > worst) worst = dv;
+                        if (dv > 1e-9) mismatches += 1;
+                    }
+                }
+                std.debug.print("AB {s} rk={d}: checked={d} mismatches={d} worst={d:.6}\n", .{ prefix, rk, checked, mismatches, worst });
+            }
             // [full k/16 tiles][rank-local n/16 tiles][words]: this rank's K-TILE
             // range (the input dim is full in the pack, rank-sliced in the part).
             const k_tiles = tr.shape[0] / tp;
@@ -441,8 +493,64 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         svh.bytes = svh_owned;
         svh.shape[0] = n;
     } else if (tp > 1 and svh.shape[0] == n) {
+        if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+            std.debug.print("EXL3 ranklocal {s}: svh={d} n={d} k={d}\n", .{ prefix, svh.shape[0], n, k });
+        }
         // The pack ships this tensor's svh rank-local (out_proj/o_proj family):
         // the k axis is still full-width, so slice suh and the k-tile range.
+        if (rk == 0 and std.mem.indexOf(u8, prefix, "layers.0.linear_attn.out_proj") != null and @import("sys").environment.read(bool, "XPU_OUTPROJ_AB", false) catch false) {
+            std.debug.print("AB ENTER {s}\n", .{prefix});
+            const words_ab = tr.shape[2];
+            const halves_ab: u16 = @intCast(words_ab / 8);
+            const k_full = k * tp;
+            const tr_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr.bytes));
+            const suh_f16 = try gpa.alloc(f16, k_full);
+            defer gpa.free(suh_f16);
+            for (suh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, suh.bytes[i * 2 ..][0..2], .little));
+            const svh_f16 = try gpa.alloc(f16, n);
+            defer gpa.free(svh_f16);
+            for (svh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, svh.bytes[i * 2 ..][0..2], .little));
+            const w_ab: core.exl3_format.Width = .{ .halves = halves_ab };
+            const out_full = try gpa.alloc(f64, k_full * n);
+            defer gpa.free(out_full);
+            const scratch_full = try gpa.alloc(f64, 2 * k_full * n);
+            defer gpa.free(scratch_full);
+            core.exl3_format.dequantize(w_ab, .mul1, tr_i16, k_full / 16, n / 16, suh_f16, svh_f16, out_full, scratch_full);
+            const k_tiles_ab = k / 16;
+            const row_bytes_ab = words_ab * 2;
+            const tr_slice_bytes = try gpa.alloc(u8, k_tiles_ab * (n / 16) * row_bytes_ab);
+            defer gpa.free(tr_slice_bytes);
+            const src_stride_ab = (n / 16) * row_bytes_ab;
+            for (0..k_tiles_ab) |kt| {
+                const src = tr.bytes[kt * src_stride_ab ..][0 .. (n / 16) * row_bytes_ab];
+                @memcpy(tr_slice_bytes[kt * (n / 16) * row_bytes_ab ..][0 .. (n / 16) * row_bytes_ab], src);
+            }
+            const suh_slice = try gpa.alloc(f16, k);
+            defer gpa.free(suh_slice);
+            for (0..k) |i| suh_slice[i] = suh_f16[i];
+            const tr_slice_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr_slice_bytes));
+            const out_slice = try gpa.alloc(f64, k * n);
+            defer gpa.free(out_slice);
+            const scratch_slice = try gpa.alloc(f64, 2 * k * n);
+            defer gpa.free(scratch_slice);
+            core.exl3_format.dequantize(w_ab, .mul1, tr_slice_i16, k_tiles_ab, n / 16, suh_slice, svh_f16, out_slice, scratch_slice);
+            var worst: f64 = 0;
+            var mismatches: usize = 0;
+            var checked: usize = 0;
+            for (0..k) |r| {
+                if (r % 7 != 0) continue;
+                for (0..n) |c| {
+                    if (c % 13 != 0) continue;
+                    checked += 1;
+                    const va = out_slice[@as(usize, r) * n + c];
+                    const vb = out_full[@as(usize, r) * n + c];
+                    const dv = @abs(va - vb);
+                    if (dv > worst) worst = dv;
+                    if (dv > 1e-9) mismatches += 1;
+                }
+            }
+            std.debug.print("AB {s} rk={d}: checked={d} mismatches={d} worst={d:.6}\n", .{ prefix, rk, checked, mismatches, worst });
+        }
         if (suh.shape[0] == k * tp) {
             const suh_owned = try gpa.dupe(u8, suh.bytes[rk * k * 2 ..][0 .. k * 2]);
             defer gpa.free(suh_owned);
@@ -450,9 +558,7 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
             suh.shape[0] = k;
         }
         if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16) {
-            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
-                std.debug.print("EXL3 ktile {s}: shape={d}x{d}x{d} k={d} n={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], k, n });
-            }
+
             const row_bytes2 = tr.shape[2] * 2;
             const k_tiles = tr.shape[0] / tp;
             const kt_lo = rk * k_tiles;
@@ -533,6 +639,63 @@ fn uploadExl3PartFull(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []
     if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
         std.debug.print("EXL3 part {s}: tr={d}x{d}x{d} suh={d} svh={d} n={d} k={d}\n", .{ prefix, tr.shape[0], tr.shape[1], tr.shape[2], suh.shape[0], svh.shape[0], n, k });
     }
+        if (rk == 0 and std.mem.indexOf(u8, prefix, "layers.0.") != null and @import("sys").environment.read(bool, "XPU_OUTPROJ_AB", false) catch false) {
+            // Host A/B: dequantize the full pack (TP=1 view) and this rank's
+            // slice; the slice's rows must equal the full's matching block.
+            const words_ab = tr.shape[2];
+            const halves_ab: u16 = @intCast(words_ab / 8);
+            const k_full = k * tp;
+            const tr_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr.bytes));
+            const suh_f16 = try gpa.alloc(f16, k_full);
+            defer gpa.free(suh_f16);
+            for (suh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, suh.bytes[i * 2 ..][0..2], .little));
+            const svh_f16 = try gpa.alloc(f16, n);
+            defer gpa.free(svh_f16);
+            for (svh_f16, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u16, svh.bytes[i * 2 ..][0..2], .little));
+            const out_full = try gpa.alloc(f64, k_full * n);
+            defer gpa.free(out_full);
+            const scratch_full = try gpa.alloc(f64, 2 * k_full * n);
+            defer gpa.free(scratch_full);
+            const w_ab: core.exl3_format.Width = .{ .halves = halves_ab };
+            core.exl3_format.dequantize(w_ab, .mul1, tr_i16, k_full / 16, n / 16, suh_f16, svh_f16, out_full, scratch_full);
+            // The rank slice: k rows [rk*k, (rk+1)*k) -> k-tiles [rk*k/16, ...)
+            const k_tiles_ab = k / 16;
+            const kt_lo_ab = rk * k_tiles_ab;
+            const row_bytes_ab = words_ab * 2;
+            const tr_slice_bytes = try gpa.alloc(u8, k_tiles_ab * (n / 16) * row_bytes_ab);
+            defer gpa.free(tr_slice_bytes);
+            const src_stride_ab = (n / 16) * row_bytes_ab;
+            for (0..k_tiles_ab) |kt| {
+                const src = tr.bytes[(kt_lo_ab + kt) * src_stride_ab ..][0 .. (n / 16) * row_bytes_ab];
+                @memcpy(tr_slice_bytes[kt * (n / 16) * row_bytes_ab ..][0 .. (n / 16) * row_bytes_ab], src);
+            }
+            const suh_slice = try gpa.alloc(f16, k);
+            defer gpa.free(suh_slice);
+            for (0..k) |i| suh_slice[i] = suh_f16[rk * k + i];
+            const tr_slice_i16: []const i16 = @alignCast(std.mem.bytesAsSlice(i16, tr_slice_bytes));
+            const out_slice = try gpa.alloc(f64, k * n);
+            defer gpa.free(out_slice);
+            const scratch_slice = try gpa.alloc(f64, 2 * k * n);
+            defer gpa.free(scratch_slice);
+            core.exl3_format.dequantize(w_ab, .mul1, tr_slice_i16, k_tiles_ab, n / 16, suh_slice, svh_f16, out_slice, scratch_slice);
+            // Compare (sampled): slice row r, col c must equal full row (rk*k + r), col c.
+            var worst: f64 = 0;
+            var mismatches: usize = 0;
+            var checked: usize = 0;
+            for (0..k) |r| {
+                if (r % 7 != 0) continue;
+                for (0..n) |c| {
+                    if (c % 13 != 0) continue;
+                    checked += 1;
+                    const va = out_slice[@as(usize, r) * n + c];
+                    const vb = out_full[@as(usize, (rk * k + r)) * n + c];
+                    const dv = @abs(va - vb);
+                    if (dv > worst) worst = dv;
+                    if (dv > 1e-9) mismatches += 1;
+                }
+            }
+            std.debug.print("AB {s} rk={d}: checked={d} mismatches={d} worst={d:.6}\n", .{ prefix, rk, checked, mismatches, worst });
+        }
     const per = full_len / tp;
     const row_lo = full_base + rk * per;
     // trellis: [k/16 tiles][n/16 tiles][words] — slice the N-TILE axis (shape[1])
