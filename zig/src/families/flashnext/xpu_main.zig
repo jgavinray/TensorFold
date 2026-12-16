@@ -114,6 +114,25 @@ pub fn main(init: std.process.Init) !void {
                 try e.stepRow(prev);
                 prev = fixed_tok;
             }
+            const twice2 = @import("sys").environment.read(bool, "XPU_TEACHER_TWICE", false) catch false;
+            if (twice2) {
+                std.debug.print("=== second cycle ===\n", .{});
+                try e.reset();
+                try prefillPlain(e, file_ids.items[0..steps]);
+                var prev2: u32 = fixed_tok;
+                for (0..steps) |j| {
+                    var top: [64]f32 = undefined;
+                    var ids2: [64]u32 = undefined;
+                    try e.candidates(2, &top, &ids2);
+                    const lg2 = try gpa.alloc(f32, e.vocab());
+                    defer gpa.free(lg2);
+                    try e.fetchLogits(lg2);
+                    const digest2 = std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(lg2));
+                    std.debug.print("fixed step={d} tok={d} top={d} logit={d:.3} logits={x:0>16}\n", .{ j, prev2, ids2[0], top[0], digest2 });
+                    try e.stepRow(prev2);
+                    prev2 = fixed_tok;
+                }
+            }
             return;
         }
         if (self_feed) {
