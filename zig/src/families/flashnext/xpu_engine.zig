@@ -256,7 +256,14 @@ pub const Engine = struct {
         for (0..e.r.tp) |rk| {
             const a = &e.r.acts[rk];
             const d = &e.r.devs[rk];
-            try d.zeroBuf(a.proj, e.r.chunk_cap * @max(e.r.shp.gdn_pw, e.r.shp.attn_pw) * 2);
+            const cap = e.r.chunk_cap;
+            const wide = e.r.shp.model.wide();
+            try d.zeroBuf(a.proj, cap * @max(e.r.shp.gdn_pw, e.r.shp.attn_pw) * 2);
+            try d.zeroBuf(a.h, cap * wide * 2);
+            try d.zeroBuf(a.mixed, cap * e.r.shp.model.hidden * 2);
+            try d.zeroBuf(a.norm, cap * wide * 2);
+            try d.zeroBuf(a.act, cap * e.r.shp.model.low * 2);
+            try d.zeroBuf(a.branch, cap * e.r.shp.model.hidden * 4);
         }
         e.m.pos = 0;
     }
