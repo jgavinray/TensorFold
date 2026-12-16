@@ -362,7 +362,23 @@ pub fn slotInto(d: *dev.Dev, slot: *const weights.Exl3Slot, x: *anyopaque, y: *a
             const x_row: *anyopaque = @ptrFromInt(@intFromPtr(x) + r_i * p.k * 2);
             const one: i32 = 1;
             try d.launch(kerns.xform, .{ .x = gx_xform, .y = 1 }, .{ x_row, p.suh, xt, @as(i32, @intCast(p.k)), one });
+            if (@import("sys").environment.read(bool, "XPU_SLOT_DUMP", false) catch false) {
+                if (d.staging.len == 0) {
+                    const cap: usize = 8 << 20;
+                    d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                }
+                try d.sync();
+                try d.copy(d.staging.ptr, xt, @min(d.staging.len, @as(usize, p.k) * 2));
+                try d.sync();
+                std.debug.print("SLOT xt0={x:0>16}\n", .{std.hash.XxHash64.hash(0, d.staging[0..@min(d.staging.len, @as(usize, p.k) * 2)])});
+            }
             try d.launch(kerns.decode, .{ .x = @intCast(p.n / 16), .y = 1 }, .{ p.tr, xt, yf, @as(i32, @intCast(p.k)), @as(i32, @intCast(p.n)), one, @as(i32, p.halves), @as(i32, 1), @as(i32, @intCast(p.n)) });
+            if (@import("sys").environment.read(bool, "XPU_SLOT_DUMP", false) catch false) {
+                try d.sync();
+                try d.copy(d.staging.ptr, yf, @min(d.staging.len, @as(usize, p.n) * 4));
+                try d.sync();
+                std.debug.print("SLOT yf0={x:0>16}\n", .{std.hash.XxHash64.hash(0, d.staging[0..@min(d.staging.len, @as(usize, p.n) * 4)])});
+            }
             if (f32_out) {
                 // The combine tail consumes f32 partials; write this part's columns
                 // as floats at the caller's pitch.

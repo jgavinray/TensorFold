@@ -392,6 +392,15 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
                 try d.copy(dst, src, tiles * row_bytes);
             }
             try d.sync();
+            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+                if (d.staging.len == 0) {
+                    const cap: usize = 8 << 20;
+                    d.staging = @as([*]u8, @ptrCast(try d.g.hostAlloc(cap)))[0..cap];
+                }
+                try d.copy(d.staging.ptr, slice_dev, @min(d.staging.len, 4096));
+                try d.sync();
+                std.debug.print("EXL3 gatherchk {s}: head={x:0>16}\n", .{ prefix, std.hash.XxHash64.hash(0, d.staging[0..4096]) });
+            }
             d.freeBuf(full_dev, tr.bytes.len);
             tr_local.bytes = @as([*]u8, @ptrCast(slice_dev))[0 .. k_tiles * tiles * row_bytes];
             tr_local.shape[1] = tiles;
@@ -560,12 +569,18 @@ fn uploadExl3Part(gpa: std.mem.Allocator, d: *Dev, store: *Store, prefix: []cons
         if (tr.rank >= 3 and tr.shape[0] == k * tp / 16 and tr.shape[1] == n / 16) {
 
             const row_bytes2 = tr.shape[2] * 2;
+            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+                std.debug.print("EXL3 src {s} rk={d}: shape={d}x{d}x{d} b0..15={x:0>32}\n", .{ prefix, rk, tr.shape[0], tr.shape[1], tr.shape[2], std.mem.readInt(u128, tr.bytes[0..16], .little) });
+            }
             const k_tiles = tr.shape[0] / tp;
             const kt_lo = rk * k_tiles;
             const kt_bytes = k_tiles * tr.shape[1] * row_bytes2;
             const tr_rows = try gpa.alloc(u8, kt_bytes);
             defer gpa.free(tr_rows);
             @memcpy(tr_rows, tr.bytes[kt_lo * tr.shape[1] * row_bytes2 ..][0 .. kt_bytes]);
+            if (@import("sys").environment.read(bool, "XPU_LOAD_TRACE", false) catch false) {
+                std.debug.print("EXL3 ktilechk {s} rk={d}: b0..15={x:0>32} len={d}\n", .{ prefix, rk, std.mem.readInt(u128, tr_rows[0..16], .little), kt_bytes });
+            }
             var tr_local2 = tr;
             tr_local2.bytes = tr_rows;
             tr_local2.shape[0] = k_tiles;

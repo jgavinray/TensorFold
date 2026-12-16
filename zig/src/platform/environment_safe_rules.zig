@@ -87,6 +87,8 @@ pub const rules = [_]Rule{
     .{ .name = "XPU_LOAD_TRACE", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints every EXL3 part upload with byte sizes; default 0)" },
     .{ .name = "XPU_OUTPROJ_AB", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 host-dequantizes the first out_proj full vs rank slice and reports mismatches; default 0)" },
     .{ .name = "XPU_ORACLE_OUTPROJ", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 runs the head oracle on the out_proj rank-slice fixture instead of the head slice; default 0)" },
+    .{ .name = "XPU_SLOT_DUMP", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints per-launch xt/yf checksums inside the exl3 slot chain; default 0)" },
+    .{ .name = "XPU_DUMP_GOUT", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 hex-dumps the layer-0 GDN output row; default 0)" },
     .{ .name = "XPU_ZERO_NKR", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 zeroes qsa_nkr/qsa_spr on every sequence reset; default 0)" },
     .{ .name = "XPU_TRACE_GDN", .scope = .xpu, .kind = .flag, .forms = "0 or 1 (1 prints one line per GDN slot dispatch; default 0)" },
     .{ .name = "XPU_PREFILL_SLICE", .scope = .xpu, .kind = .positive, .min = 1, .max = 2048, .forms = "1 to 2048 (caps the prefill pass width in rows; 0 uses the full chunk; default 0)" },

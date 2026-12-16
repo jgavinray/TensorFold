@@ -316,7 +316,25 @@ pub const Runner = struct {
                     try d.copy(d.staging.ptr + 192, a.proj, 64);
                     try d.sync();
                     const sf: f32 = @bitCast(std.mem.readInt(u32, d.staging[64..68], .little));
-                    std.debug.print("TP2 l0 rk={d} gout0={x:0>16} send0={x:0>16} sf={d:.4} mixed0={x:0>16} proj0={x:0>16}\n", .{ rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]), sf, std.hash.XxHash64.hash(0, d.staging[128..192]), std.hash.XxHash64.hash(0, d.staging[192..256]) });
+                    const gbits: u16 = std.mem.readInt(u16, d.staging[0..2], .little);
+                    const gv: f32 = @floatCast(@as(f16, @bitCast(gbits)));
+                    var nan_count: usize = 0;
+                    for (0..32) |ei| {
+                        const b: u16 = std.mem.readInt(u16, d.staging[ei * 2 ..][0..2], .little);
+                        const exp_bits: u16 = (b >> 7) & 0x1F;
+                        if (exp_bits == 0x1F) nan_count += 1;
+                    }
+                    if (@import("sys").environment.read(bool, "XPU_DUMP_GOUT", false) catch false) {
+                        const gpa2 = r.gpa;
+                        const buf = gpa2.alloc(u8, 4096) catch null;
+                        if (buf) |bb| {
+                            defer gpa2.free(bb);
+                            try d.copy(bb.ptr, a.gout, 4096);
+                            try d.sync();
+                            for (bb, 0..) |b, i| std.debug.print("{x:0>2}{s}", .{ b, if (i % 16 == 15) "\n" else " " });
+                        }
+                    }
+                    std.debug.print("TP2 l0 rk={d} gout0={x:0>16} send0={x:0>16} sf={d:.4} mixed0={x:0>16} proj0={x:0>16} g0={d:.4} nan_in_32={d}\n", .{ rk, std.hash.XxHash64.hash(0, d.staging[0..64]), std.hash.XxHash64.hash(0, d.staging[64..128]), sf, std.hash.XxHash64.hash(0, d.staging[128..192]), std.hash.XxHash64.hash(0, d.staging[192..256]), gv, nan_count });
                 }
             }
             try tp_hc.finishLayerAttn(r, 0, rows, br_dst[0..r.tp], fuse_hc);
