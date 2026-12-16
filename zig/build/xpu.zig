@@ -31,8 +31,8 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         .{ "gdn", "zig/kernels/xpu/qwen27/gdn_chunk.cl", "" },
         .{ "drafter", "zig/kernels/xpu/qwen27/drafter.cl", "" },
         .{ "tp", "zig/kernels/xpu/tp.cl", "" },
-        .{ "flashnext", "zig/kernels/xpu/flashnext/flashnext.cl", " -I zig/kernels/xpu/flashnext" },
-        .{ "flashnext35", "zig/kernels/xpu/flashnext/flashnext.cl", " -I zig/kernels/xpu/flashnext -DFN_SHAPE_35" },
+        .{ "flashnext", "zig/kernels/xpu/flashnext/flashnext.cl", " -I zig/kernels/xpu/flashnext -DFN_ULTRA_HC" },
+        .{ "flashnext35", "zig/kernels/xpu/flashnext/flashnext.cl", " -I zig/kernels/xpu/flashnext -DFN_SHAPE_35 -DFN_ULTRA_HC" },
         .{ "flashnext_gdnexact", "zig/kernels/xpu/flashnext/fn_gdn_exact.cl", "" },
         .{ "flashnext35_gdnexact", "zig/kernels/xpu/flashnext/fn_gdn_exact.cl", " -DFN_SHAPE_35" },
         .{ "flashnext_dflash2", "zig/kernels/xpu/flashnext/fn_dflash2.cl", " -cl-mad-enable" },
@@ -230,6 +230,9 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         oracle.addAnonymousImport("exl3_qwen4_tile", .{ .root_source_file = b.path("zig/tests/fixtures/exl3_qwen4_tile.bin") });
         const oracle_exe = b.addExecutable(.{ .name = "tf-xpu-exl3-oracle", .root_module = oracle });
         b.step("xpu-exl3-oracle", "The EXL3 decode GEMV against the fp64 oracle on one real 4.0 bpw tile").dependOn(&b.addInstallArtifact(oracle_exe, .{}).step);
+        const router_oracle = b.createModule(.{ .root_source_file = b.path("zig/xpu_router_oracle.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "ze", .module = ze_mod }, .{ .name = "device_id", .module = device_id_mod }, .{ .name = "image", .module = embedded_fn } } });
+        const router_oracle_exe = b.addExecutable(.{ .name = "tf-xpu-router-oracle", .root_module = router_oracle });
+        b.step("xpu-router-oracle", "fn_router_dpas_1 standalone against a host reference").dependOn(&b.addInstallArtifact(router_oracle_exe, .{}).step);
     }
     // device tests: a skip message and exit 0 without a Level Zero device or a model (`xpu-tests` is Nemotron's, -Dxpu)
     const tests_step = b.step("xpu-qwen27-tests", "Build the 27B XPU device tests (means, seam, close and tf-xpu-qwen27-tail-test)");

@@ -172,6 +172,9 @@ pub const Kernels = struct {
     attn_merge: ze.H,
     attn_gate: ze.H,
     router_1: ze.H,
+    hc_down_dense: ze.H = undefined,
+    hc_upmix_dense: ze.H = undefined,
+    ultra_dense: ze.H = undefined,
     router_mm: ze.H,
     route_topk: ze.H,
     moe_compact: ze.H,
@@ -203,6 +206,8 @@ pub const Dev = struct {
     exl3_routed: ?@import("xpu_weights.zig").Exl3Routed = null,
     exl3_shared: ?@import("xpu_weights.zig").Exl3Shared = null,
     debug_sync: bool = false, // XPU_DEBUG_SYNC=1: sync after every launch (fault isolation)
+    /// handle -> kernel name, filled at loadK when debug_sync is on (fault reports)
+    handle_names: ?*std.StringHashMap(usize) = null,
     kf_fuse: ?q4fast.FuseKernels = null,
     kf_prefill: ?prefill.Kernels = null,
     base_mod: ze.H = null,
@@ -216,6 +221,7 @@ pub const Dev = struct {
 
     pub fn initFromGpu(g: ze.Gpu, model: geometry.Shape, want_ctrl_fast: bool) !Dev {
         var d: Dev = .{ .model = model, .g = g, .list = null, .k = undefined };
+        d.debug_sync = @import("sys").environment.read(bool, "XPU_DEBUG_SYNC", false) catch false;
         d.list = try d.g.immediate(0, 0);
         const image: []const u8 = switch (model.format) {
             .mlx_q4 => if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext,
@@ -266,6 +272,9 @@ pub const Dev = struct {
             .attn_merge = try d.loadK(m, "fn_attn_merge", 16),
             .attn_gate = try d.loadK(m, "fn_attn_gate", 256),
             .router_1 = try d.loadK(m, "fn_router_dpas_1", 64),
+            .hc_down_dense = try d.loadK(m, "fn_ultra_hc_down", 64),
+            .hc_upmix_dense = try d.loadK(m, "fn_ultra_hc_upmix", 64),
+            .ultra_dense = try d.loadK(m, "fn_ultra_dense", 64),
             .router_mm = try d.loadK(m, "fn_router_dpas_mm", 128),
             .route_topk = try d.loadK(m, "fn_route_topk", 128),
             .moe_compact = try d.loadK(m, "fn_moe_compact", 256),
@@ -331,6 +340,14 @@ pub const Dev = struct {
             std.debug.print("XPU: kernel {s} FAILED: {s}\n", .{ name, @errorName(err) });
             return err;
         };
+        if (d.debug_sync) {
+            if (d.handle_names == null) {
+                const map = try std.heap.page_allocator.create(std.StringHashMap(usize));
+                map.* = std.StringHashMap(usize).init(std.heap.page_allocator);
+                d.handle_names = map;
+            }
+            try d.handle_names.?.put(std.mem.span(name), @intFromPtr(k));
+        }
         ze.check(d.g.api.zeKernelSetGroupSize(k, wg, 1, 1)) catch |err| {
             std.debug.print("XPU: kernel {s} wg={d} SetGroupSize FAILED: {s}\n", .{ name, wg, @errorName(err) });
             return err;
@@ -446,7 +463,14 @@ pub const Dev = struct {
         try ze.check(d.g.api.zeCommandListAppendLaunchKernel(d.list, k, &groups, null, 0, null));
         if (d.debug_sync) {
             d.sync() catch |err| {
-                std.debug.print("XPU_DEBUG_SYNC: launch of kernel handle {x} (groups {d}x{d}) FAULTED: {s}\n", .{ @intFromPtr(k), groups.x, groups.y, @errorName(err) });
+                var known: ?[]const u8 = null;
+                if (d.handle_names) |map| {
+                    var it = map.iterator();
+                    while (it.next()) |e| {
+                        if (e.value_ptr.* == @intFromPtr(k)) known = e.key_ptr.*;
+                    }
+                }
+                std.debug.print("XPU_DEBUG_SYNC: launch of kernel {s} (handle {x}, groups {d}x{d}) FAULTED: {s}\n", .{ known orelse "unknown", @intFromPtr(k), groups.x, groups.y, @errorName(err) });
                 return err;
             };
         }

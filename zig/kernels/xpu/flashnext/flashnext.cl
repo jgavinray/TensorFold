@@ -392,7 +392,7 @@ KERNEL(256) void fn_bf16_to_f32(global const ushort *IN, global float *OUT, int 
 #include "fn_qsa.cl"
 #include "fn_moe_head.cl"
 
-#ifdef FN_QWEN4_TFQ_ULTRA
+#if defined(FN_QWEN4_TFQ_ULTRA) || defined(FN_ULTRA_HC)
 // Match the reference reduction of 32 pairs per 64-column panel.
 static inline float ultra_dot(global const ushort *x, global const uint *w, uint col, uint k) {
   const uint group = col / 16;

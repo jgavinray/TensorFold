@@ -119,8 +119,10 @@ pub const Runner = struct {
             }
         };
 
-        const fast_q4 = try q4fast.enabled();
-        const fast_prefill = try prefill.enabled();
+        // The q4fast/prefillfast kernels assume the MLX-Q4 packed weight layout;
+        // the exl3 path's projections are trellis slots, so both stay off.
+        const fast_q4 = (model.format != .exl3) and try q4fast.enabled();
+        const fast_prefill = (model.format != .exl3) and try prefill.enabled();
         for (0..tp) |rk| {
             r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], model, ctrl_fast);
             try q4fast.loadIfEnabled(&r.devs[rk], fast_q4);

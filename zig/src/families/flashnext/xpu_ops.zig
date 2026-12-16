@@ -50,6 +50,11 @@ pub fn linearBf16(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: us
     const n_i: i32 = @intCast(q.n);
     const r_i: i32 = @intCast(rows);
     if (d.tfq) |kernels| return d.launch(kernels.dense, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast(rows) }, .{ x, q.w.?, y, k_i, n_i, @as(u32, 0) });
+    // A dense projection (packed bf16 weights, no q4 scales): the ultra dense
+    // matvec from the base image reads exactly this tile layout.
+    if (q.s == null) {
+        return d.launch(d.k.ultra_dense, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast(rows) }, .{ x, q.w.?, y, k_i, n_i, @as(u32, 0) });
+    }
     const groups = q.k / 32;
     const split4 = (groups >= 16) and ((groups & 3) == 0);
     const nb_total = (q.n + 15) / 16;
@@ -115,6 +120,13 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
 }
 
 pub fn hcReadoutPostNorm(d: *Dev, a: *RankActs, hc: HcW, rows: usize) !void {
+    // A dense mixer (no q4 scales/biases) runs the ultra dense pair from the base
+    // image; the q4fast kernels would read the packed layout that isn't there.
+    if (hc.down.s == null) {
+        try d.launch(d.k.hc_down_dense, .{ .x = @intCast((hc.n_down + 63) / 64), .y = @intCast(rows) }, .{ a.norm, hc.down.w.?, a.act, a.inj, @as(u32, @intCast(hc.n_down)) });
+        try d.launch(d.k.hc_upmix_dense, .{ .x = d.model.hidden / 64, .y = @intCast(rows) }, .{ a.act, a.norm, hc.up.w.?, a.mixed });
+        return;
+    }
     if (try q4fast.hcReadout(d, a, hc, rows)) return;
     if (try prefill.hcReadout(d, a, hc, rows)) return;
     const ndn_i: i32 = @intCast(hc.n_down);
@@ -228,7 +240,6 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     try d.launch(ck.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
     if (d.model.format == .exl3) {
-        if (rows > 16) return error.Exl3MoePrefillPending; // MOE-BISECT: grouped kernel validity at prefill sizes unknown
         const routed = d.exl3_routed.?;
         const kerns = d.exl3_kernels.?;
         const max_grp: u32 = @intCast(@min(rows * d.model.topk, shp.local_e + (rows * d.model.topk) / 32));
